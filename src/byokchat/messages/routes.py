@@ -1,0 +1,208 @@
+from cursedapi import CursedError
+from cursedapi.auth import Policy
+from cursedapi.fastapi import ResponseSpec
+from cursedapi.filtering import FilterField
+from cursedapi.resources import Relation
+from cursedapi.sqlalchemy import SQLAlchemyBackend
+from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import or_, select
+
+from byokchat.api.responses import bearer_errors
+from byokchat.conversations.models import Conversation
+from byokchat.conversations.routes import conversation_owner
+from byokchat.conversations.schemas import ConversationSummary
+from byokchat.db.base import unix_now
+from byokchat.messages.models import Message
+from byokchat.messages.schemas import MessageRead, MessageUpdate, MessageVariants
+
+
+class MessageBackend(SQLAlchemyBackend):
+    async def list(self, session, *, query=None, order=(), **kwargs):
+        if not order and query is not None and not query.sort:
+            position = Message.position.desc() if query.order_echo == "desc" else Message.position.asc()
+            order = (position,)
+        return await super().list(session, query=query, order=order, **kwargs)
+
+
+class MessagePolicy(Policy):
+    def __init__(self, *, versions_only=False):
+        self.versions_only = versions_only
+
+    def authorize(self, ctx):
+        return ctx.principal is not None
+
+    async def scope(self, ctx):
+        if self.versions_only:
+            return Message.is_current.is_(False), Message.kind == "text"
+        if ctx.operation == "list":
+            return or_(Message.is_current.is_(True), Message.kind == "generation_error")
+        if ctx.operation in {"update", "delete"}:
+            await lock_conversation_for_write(ctx)
+        return None
+
+    async def authorize_object(self, ctx, message):
+        if ctx.operation in {"update", "delete"} and message.kind == "greeting":
+            return False
+        if ctx.operation == "update":
+            return message.role == "assistant" and message.kind == "text"
+        return True
+
+
+def message_id(ctx, parameter):
+    try:
+        value = TypeAdapter(int).validate_python(ctx.path_params[parameter])
+    except ValidationError as exc:
+        raise CursedError(ctx.codes.INVALID_REQUEST, "Invalid identifier.") from exc
+    if not 0 < value <= 2**64 - 1:
+        raise CursedError(ctx.codes.INVALID_REQUEST, "Invalid identifier.")
+    return value
+
+
+async def lock_conversation_for_write(ctx):
+    from byokchat.generation.service import ensure_idle
+
+    conversation_id = message_id(ctx, "parent_id")
+    # Generation takes the same parent lock before reading or writing messages.
+    conversation = await ctx.session.scalar(
+        select(Conversation)
+        .where(Conversation.id == conversation_id, *conversation_owner(ctx.principal))
+        .with_for_update()
+    )
+    if conversation is None:
+        raise CursedError(ctx.codes.OBJECT_NOT_FOUND)
+    await ensure_idle(ctx.session, conversation_id)
+    ctx.state["history_conversation"] = conversation
+    return conversation
+
+
+async def fetch_variant(ctx, conversation_id):
+    selected = await ctx.session.scalar(select(Message).join(Conversation).where(
+        Message.id == message_id(ctx, "object_id"), Message.conversation_id == conversation_id,
+        *conversation_owner(ctx.principal),
+    ))
+    if selected is None:
+        raise CursedError(ctx.codes.OBJECT_NOT_FOUND, "Message not found.")
+    if selected.variant_group_id is None:
+        raise CursedError(ctx.codes.CONFLICT, "This message has no reply variants.")
+    return selected
+
+
+def variant_members(selected):
+    return select(Message).where(
+        Message.conversation_id == selected.conversation_id,
+        Message.variant_group_id == selected.variant_group_id,
+    )
+
+
+def invalidate_memory(ctx, message):
+    conversation = ctx.state["history_conversation"]
+    conversation.updated_at = unix_now()
+    if (
+        message.is_current
+        and message.kind != "generation_error"
+        and conversation.memory_through_id is not None
+        and message.position <= conversation.memory_through_id
+    ):
+        conversation.memory = ""
+        conversation.memory_through_id = None
+
+
+def register(api, conversation_resource):
+    def add_resource(path, policy, operations, bulk, **options):
+        return api.add_resource(
+            f"/conversations/{{parent_id}}/{path}",
+            singular="message",
+            plural="messages",
+            backend=MessageBackend(Message, relations={"conversation"}, columns={"position": Message.position}),
+            relations={"conversation": Relation(ConversationSummary)},
+            read_schema=MessageRead,
+            parent=conversation_resource,
+            parent_fk="conversation_id",
+            policy=policy,
+            operations=operations,
+            bulk=bulk,
+            selectable_fields=True,
+            search_fields={"content"},
+            sort_fields={"id", "position", "added_at", "updated_at"},
+            filter_fields={
+                "id": FilterField(int, {"==", "IN"}),
+                "reply_to_id": FilterField(int, {"==", "IN", "IS NULL"}),
+                "variant_group_id": FilterField(int, {"==", "IN", "IS NULL"}),
+                "role": FilterField(str, {"=="}),
+                "kind": FilterField(str, {"=="}),
+                "added_at": FilterField(int, {"==", ">=", "<="}),
+            },
+            **options,
+        )
+
+    messages = add_resource(
+        "messages",
+        MessagePolicy(),
+        {"list", "get", "update", "delete"},
+        {"get", "update", "delete"},
+        update_schema=MessageUpdate,
+        partial=True,
+    )
+    add_resource(
+        "message-versions",
+        MessagePolicy(versions_only=True),
+        {"list", "get"},
+        {"get"},
+    )
+
+    @messages.hook("before_delete")
+    async def clear_memory_on_delete(ctx, message):
+        invalidate_memory(ctx, message)
+
+    @messages.hook("after_update")
+    async def clear_memory_on_edit(ctx, message):
+        invalidate_memory(ctx, message)
+
+    variant_errors = {
+        **bearer_errors(),
+        "invalid_id": ResponseSpec("INVALID_REQUEST", "Invalid conversation or message identifier."),
+        "not_found": ResponseSpec("OBJECT_NOT_FOUND", "The message or conversation is not accessible."),
+    }
+
+    @api.action(
+        "GET", "/conversations/{parent_id}/messages/{object_id}/variants",
+        resource=messages, summary="Read reply variants",
+        responses={
+            "variants": ResponseSpec("SUCCESS", "The main reply and its saved alternatives.", MessageVariants),
+            "not_a_variant": ResponseSpec("CONFLICT", "This message has no reply variants."),
+            **variant_errors,
+        },
+    )
+    async def variants(ctx):
+        selected = await fetch_variant(ctx, message_id(ctx, "parent_id"))
+        entries = (await ctx.session.scalars(variant_members(selected).order_by(Message.id))).all()
+        return ctx.respond("variants", data={
+            "main_message": next((item for item in entries if item.is_current), None),
+            "alternatives": [item for item in entries if not item.is_current and item.kind == "text"],
+        })
+
+    @api.action(
+        "POST", "/conversations/{parent_id}/messages/{object_id}/activate",
+        resource=messages, transactional=True, summary="Select the main reply variant",
+        description="Select a saved assistant reply without calling the provider or moving its place in the chat.",
+        responses={
+            "activated": ResponseSpec("SUCCESS", "The selected main reply.", MessageRead, response_key="message"),
+            "conflict": ResponseSpec("CONFLICT", "A generation is active or this message cannot be selected."),
+            **variant_errors,
+        },
+    )
+    async def activate(ctx):
+        conversation = await lock_conversation_for_write(ctx)
+        selected = await fetch_variant(ctx, conversation.id)
+        if selected.kind != "text":
+            raise CursedError(ctx.codes.CONFLICT, "Only saved assistant replies can be selected.")
+        if not selected.is_current:
+            previous = await ctx.session.scalar(variant_members(selected).where(Message.is_current.is_(True)))
+            if previous is not None:
+                previous.is_current = False
+            selected.is_current = True
+            invalidate_memory(ctx, selected)
+            await ctx.session.flush()
+        return ctx.respond("activated", data=selected)
+
+    return messages

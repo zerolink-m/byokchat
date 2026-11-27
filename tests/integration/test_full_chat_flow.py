@@ -1,0 +1,207 @@
+import asyncio
+import os
+from uuid import uuid4
+
+import httpx
+import pytest
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from byokchat.db.metadata import metadata
+from byokchat.db.session import create_database
+from byokchat.main import create_app
+from byokchat.providers import client as provider_client
+from byokchat.providers import routes as provider_routes
+from byokchat.settings import Settings
+
+
+@pytest.fixture
+async def api(tmp_path, monkeypatch):
+    mysql_url = os.environ.get("BYOKCHAT_TEST_MYSQL_URL")
+    settings = Settings(
+        database_url=mysql_url or "mysql+asyncmy://unused@localhost/unused",
+        jwt_secret="chat-integration-test-secret-" * 2,
+        background_jobs=False,
+        memory_max_tokens=96,
+    )
+    if mysql_url:
+        engine, factory = create_database(mysql_url)
+    else:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'chat.sqlite'}")
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def foreign_keys(connection, record):
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(metadata.create_all)
+
+    async def unavailable(*args, **kwargs):
+        raise provider_client.ProviderError("Provider does not offer a catalog.")
+
+    monkeypatch.setattr(provider_routes, "discover_models", unavailable)
+    app = create_app(settings, session_factory=factory)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+    finally:
+        await engine.dispose()
+
+
+async def call(api, method, path, *, status=200, data=None, token=None, key=None):
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if key:
+        headers["Idempotency-Key"] = key
+    kwargs = {} if data is None else {"json": {"data": data}}
+    response = await api.request(method, "/v1" + path, headers=headers, **kwargs)
+    assert response.status_code == status, response.text
+    assert response.headers["cursed-version"] == "1.2"
+    return response.json()
+
+
+async def setup_chat(api):
+    account = await call(api, "POST", "/auth/register", status=201, data={
+        "email": f"reader-{uuid4().hex}@example.com",
+        "password": "test-only-password",
+    })
+    assert set(account["data"]) == {"refresh_token"}
+    refresh = account["data"]["refresh_token"]
+    await call(api, "GET", "/users/me", status=401, token=refresh)
+    access = (await call(api, "POST", "/auth/refresh", token=refresh))["data"]["access_token"]
+    provider = (await call(api, "POST", "/providers", status=201, token=access, data={
+        "provider": {"base_url": "https://93.184.216.34/v1", "models": {
+            "test-model": {"context_window": 700, "max_input_tokens": 600, "max_output_tokens": 100},
+        }},
+    }))["data"]["provider"]
+    bot = (await call(api, "POST", "/bots", status=201, token=access, data={
+        "bot": {"name": "Lina", "description": "Ranger", "greeting": "Hi!",
+                "system_prompt": "You are Lina."},
+    }))["data"]["bot"]
+    conversation = (await call(api, "POST", "/conversations", status=201, token=access, data={
+        "conversation": {"bot_id": bot["id"]},
+    }))["data"]["conversation"]
+    return access, bot["id"], conversation["id"], {"provider_id": provider["id"], "model": "test-model"}
+
+
+async def test_generation_replay_failure_and_retry_after_bot_deletion(api, monkeypatch):
+    calls = []
+    long_reply = "The map is in my bag. " * 3500
+
+    async def generate(provider, model, messages, options, **kwargs):
+        calls.append(messages)
+        if len(calls) == 2:
+            raise provider_client.ProviderError("Provider request timed out.")
+        return "I found the map." if len(calls) == 1 else long_reply
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    access, bot_id, conversation, selection = await setup_chat(api)
+    path = f"/conversations/{conversation}/messages"
+    greeting = (await call(api, "GET", path, token=access))["data"]["messages"][0]
+    assert greeting["content"] == "Hi!"
+    await call(api, "DELETE", f"/bots/{bot_id}", token=access)
+    input_body = {"message": {**selection, "content": "Did you find it?"}}
+    first = await call(api, "POST", path, status=201, token=access, data=input_body, key="send-1")
+    replay = await call(api, "POST", path, status=201, token=access, data=input_body, key="send-1")
+    assert replay["metadata"]["idempotency_replay"] is True
+    assert replay["data"] == first["data"]
+    assert len(calls) == 1
+    assert calls[0][0] == {"role": "system", "content": "You are Lina."}
+
+    first_id = first["data"]["assistant_message"]["id"]
+    regen = f"{path}/{first_id}/regenerate"
+    error = await call(api, "POST", regen, status=502, token=access, data=selection, key="failed")
+    assert error["data"]["assistant_message"]["kind"] == "generation_error"
+    assert error["data"]["assistant_message"]["content"].startswith("GENERATION ERROR:")
+    retry = await call(api, "POST", regen, status=201, token=access, data=selection, key="retry")
+    assert retry["data"]["assistant_message"]["content"] == long_reply
+    versions = await call(api, "GET", f"/conversations/{conversation}/message-versions", token=access)
+    assert [entry["id"] for entry in versions["data"]["messages"]] == [first_id]
+    assert all("GENERATION ERROR" not in item["content"] for item in calls[-1])
+
+
+async def test_parallel_send_and_lazy_memory(api, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def generate(provider, model, messages, options, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+        if messages[0]["content"].startswith("Summarize"):
+            return "Lina is in the library."
+        return "a" * 105
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    access, _, conversation, selection = await setup_chat(api)
+    path = f"/conversations/{conversation}/messages"
+    body = {"message": {**selection, "content": "x" * 150}}
+    first = asyncio.create_task(call(api, "POST", path, status=201, token=access, data=body))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        await call(api, "POST", path, status=409, token=access, data=body)
+    finally:
+        release.set()
+        await first
+    assert len(calls) == 1
+    await call(api, "POST", path, status=201, token=access, data=body)
+    await call(api, "POST", path, status=201, token=access, data=body)
+    chat = (await call(api, "GET", f"/conversations/{conversation}", token=access))["data"]["conversation"]
+    assert chat["memory"] == "Lina is in the library."
+    assert any("Lina is in the library." in entry["content"] for entry in calls[-1])
+
+
+async def test_reply_variants_share_position_and_only_main_can_regenerate(api, monkeypatch):
+    calls = []
+
+    async def generate(provider, model, messages, options, **kwargs):
+        calls.append(messages)
+        return f"Reply {len(calls)}"
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    access, _, conversation, selection = await setup_chat(api)
+    path = f"/conversations/{conversation}/messages"
+
+    async def send(content):
+        return (await call(api, "POST", path, status=201, token=access, data={
+            "message": {**selection, "content": content},
+        }))["data"]
+
+    async def regenerate(message, *, status=201):
+        return (await call(api, "POST", f"{path}/{message['id']}/regenerate",
+                           status=status, token=access, data=selection))["data"]
+
+    first = (await send("First question."))["assistant_message"]
+    second = (await regenerate(first))["assistant_message"]
+    third = (await regenerate(second))["assistant_message"]
+    assert {item["variant_group_id"] for item in (first, second, third)} == {first["id"]}
+    assert first["position"] == second["position"] == third["position"]
+    await regenerate(first, status=409)
+    await call(api, "POST", f"{path}/{first['id']}/activate", token=access)
+    await call(api, "POST", f"{path}/{first['id']}/activate", token=access)
+    assert len(calls) == 3
+    variants = (await call(api, "GET", f"{path}/{third['id']}/variants", token=access))["data"]
+    assert variants["main_message"]["id"] == first["id"]
+    assert {item["id"] for item in variants["alternatives"]} == {second["id"], third["id"]}
+    assert all(not item["is_current"] for item in variants["alternatives"])
+    await regenerate(third, status=409)
+    fourth = (await regenerate(first))["assistant_message"]
+    assert fourth["is_current"] and fourth["variant_group_id"] == first["variant_group_id"]
+
+    later = await send("Later question.")
+    await call(api, "POST", f"{path}/{second['id']}/activate", token=access)
+    messages = (await call(api, "GET", path, token=access))["data"]["messages"]
+    assert [item["id"] for item in messages][-3:] == [
+        second["id"], later["user_message"]["id"], later["assistant_message"]["id"],
+    ]
+    await regenerate(second, status=409)
+    await send("Final question.")
+    context = [item["content"] for item in calls[-1]]
+    assert context.index("Reply 2") < context.index("Later question.")
+    assert not {"Reply 1", "Reply 3", "Reply 4"}.intersection(context)

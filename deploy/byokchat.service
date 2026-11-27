@@ -1,0 +1,27 @@
+[Unit]
+Description=BYOK Chat API
+Wants=network-online.target
+Requires=mysql.service
+After=network-online.target mysql.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+RuntimeDirectory=byokchat
+CacheDirectory=byokchat
+WorkingDirectory=/run/byokchat
+EnvironmentFile=/opt/byokchat/.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TIKTOKEN_CACHE_DIR=/var/cache/byokchat/tiktoken
+ExecStart=/opt/byokchat/venv/bin/python -m uvicorn byokchat.main:create_app --factory --host 127.0.0.1 --port 3838
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
