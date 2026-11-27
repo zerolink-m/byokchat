@@ -132,10 +132,14 @@ async def test_generation_adapters(monkeypatch, response_type, path, body, token
     ) == "Hi"
 
 
-async def test_provider_error_does_not_expose_upstream_response(monkeypatch):
+@pytest.mark.parametrize(("status", "code"), [
+    (401, "PROVIDER_AUTH_FAILED"), (402, "PROVIDER_QUOTA_EXHAUSTED"),
+    (429, "PROVIDER_RATE_LIMITED"), (504, "PROVIDER_TIMEOUT"),
+])
+async def test_provider_error_does_not_expose_upstream_response(monkeypatch, status, code):
     @asynccontextmanager
     async def fake_client(*args, **kwargs):
-        handler = lambda req: httpx.Response(401, json={"error": {"message": "sensitive-key"}})
+        handler = lambda req: httpx.Response(status, json={"error": {"message": "sensitive-key"}})
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             yield http
 
@@ -144,4 +148,5 @@ async def test_provider_error_does_not_expose_upstream_response(monkeypatch):
                                response_type="chat_completions", models={})
     with pytest.raises(client.ProviderError) as err:
         await client.discover_models(provider)
-    assert str(err.value) == "The provider returned HTTP 401."
+    assert str(err.value) == f"The provider returned HTTP {status}."
+    assert err.value.code == code

@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+from byokchat.api.codes import register_application_codes
 from byokchat.bots.routes import register as register_bots
 from byokchat.conversations.models import Conversation
 from byokchat.conversations.routes import register as register_conversations
@@ -38,10 +39,11 @@ async def history():
         return SimpleNamespace(id=int(value), role="admin" if value == "3" else "user") if value else None
 
     api = CursedAPI(session_factory=sessions, principal=principal)
+    register_application_codes(api)
 
     @api.map_exception(GenerationBusy)
     async def generation_conflict(ctx, exc):
-        return CursedError(ctx.codes.CONFLICT, str(exc))
+        return CursedError(ctx.codes[exc.code], str(exc))
 
     register_bots(api)
     register_messages(api, register_conversations(api))
@@ -140,8 +142,9 @@ async def test_message_permissions_and_memory_invalidation(history):
         conversation.memory_through_id = assistant.id
 
     patch = {"data": {"message": {"content": "Edited."}}}
-    for message_id in (greeting_id, user.id):
-        assert (await client.patch(f"{base}/{message_id}", headers=as_user(2), json=patch)).status_code == 403
+    for message_id, code in ((greeting_id, "390"), (user.id, "391")):
+        forbidden = await client.patch(f"{base}/{message_id}", headers=as_user(2), json=patch)
+        assert forbidden.status_code == 403 and forbidden.json()["code"] == code
     assert (await client.delete(f"{base}/{greeting_id}", headers=as_user(3))).status_code == 403
     assert (await client.patch(f"{base}/{assistant.id}", headers=as_user(1), json=patch)).status_code == 404
 
@@ -158,6 +161,7 @@ async def test_message_permissions_and_memory_invalidation(history):
     assert blocked.status_code == 409, blocked.text
     blocked = await client.post(f"{base}/{earlier.id}/activate", headers=as_user(2))
     assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["code"] == "384"
     async with sessions.begin() as session:
         task = await session.scalar(select(GenerationRequest))
         task.state = "failed"

@@ -7,7 +7,7 @@ from cursedapi.sqlalchemy import SQLAlchemyBackend
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import or_, select
 
-from byokchat.api.responses import bearer_errors
+from byokchat.api.responses import application_errors, bearer_errors, document_crud_errors
 from byokchat.conversations.models import Conversation
 from byokchat.conversations.routes import conversation_owner
 from byokchat.conversations.schemas import ConversationSummary
@@ -42,9 +42,9 @@ class MessagePolicy(Policy):
 
     async def authorize_object(self, ctx, message):
         if ctx.operation in {"update", "delete"} and message.kind == "greeting":
-            return False
-        if ctx.operation == "update":
-            return message.role == "assistant" and message.kind == "text"
+            raise CursedError(ctx.codes.GREETING_IMMUTABLE)
+        if ctx.operation == "update" and (message.role != "assistant" or message.kind != "text"):
+            raise CursedError(ctx.codes.MESSAGE_NOT_EDITABLE)
         return True
 
 
@@ -69,7 +69,7 @@ async def lock_conversation_for_write(ctx):
         .with_for_update()
     )
     if conversation is None:
-        raise CursedError(ctx.codes.OBJECT_NOT_FOUND)
+        raise CursedError(ctx.codes.CHAT_CONVERSATION_NOT_FOUND)
     await ensure_idle(ctx.session, conversation_id)
     ctx.state["history_conversation"] = conversation
     return conversation
@@ -81,9 +81,9 @@ async def fetch_variant(ctx, conversation_id):
         *conversation_owner(ctx.principal),
     ))
     if selected is None:
-        raise CursedError(ctx.codes.OBJECT_NOT_FOUND, "Message not found.")
+        raise CursedError(ctx.codes.CHAT_MESSAGE_NOT_FOUND)
     if selected.variant_group_id is None:
-        raise CursedError(ctx.codes.CONFLICT, "This message has no reply variants.")
+        raise CursedError(ctx.codes.NO_REPLY_VARIANTS)
     return selected
 
 
@@ -143,6 +143,8 @@ def register(api, conversation_resource):
         update_schema=MessageUpdate,
         partial=True,
     )
+    write_errors = ("GENERATION_IN_PROGRESS", "GREETING_IMMUTABLE", "CHAT_CONVERSATION_NOT_FOUND")
+    document_crud_errors(api, messages, update=(*write_errors, "MESSAGE_NOT_EDITABLE"), delete=write_errors)
     add_resource(
         "message-versions",
         MessagePolicy(versions_only=True),
@@ -161,7 +163,7 @@ def register(api, conversation_resource):
     variant_errors = {
         **bearer_errors(),
         "invalid_id": ResponseSpec("INVALID_REQUEST", "Invalid conversation or message identifier."),
-        "not_found": ResponseSpec("OBJECT_NOT_FOUND", "The message or conversation is not accessible."),
+        **application_errors("CHAT_MESSAGE_NOT_FOUND", "NO_REPLY_VARIANTS"),
     }
 
     @api.action(
@@ -169,7 +171,6 @@ def register(api, conversation_resource):
         resource=messages, summary="Read reply variants",
         responses={
             "variants": ResponseSpec("SUCCESS", "The main reply and its saved alternatives.", MessageVariants),
-            "not_a_variant": ResponseSpec("CONFLICT", "This message has no reply variants."),
             **variant_errors,
         },
     )
@@ -187,15 +188,15 @@ def register(api, conversation_resource):
         description="Select a saved assistant reply without calling the provider or moving its place in the chat.",
         responses={
             "activated": ResponseSpec("SUCCESS", "The selected main reply.", MessageRead, response_key="message"),
-            "conflict": ResponseSpec("CONFLICT", "A generation is active or this message cannot be selected."),
             **variant_errors,
+            **application_errors("GENERATION_IN_PROGRESS", "VARIANT_NOT_SELECTABLE", "CHAT_CONVERSATION_NOT_FOUND"),
         },
     )
     async def activate(ctx):
         conversation = await lock_conversation_for_write(ctx)
         selected = await fetch_variant(ctx, conversation.id)
         if selected.kind != "text":
-            raise CursedError(ctx.codes.CONFLICT, "Only saved assistant replies can be selected.")
+            raise CursedError(ctx.codes.VARIANT_NOT_SELECTABLE)
         if not selected.is_current:
             previous = await ctx.session.scalar(variant_members(selected).where(Message.is_current.is_(True)))
             if previous is not None:

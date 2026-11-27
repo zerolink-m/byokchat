@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Enum, ForeignKey, Index, Text, func, true
+from sqlalchemy import Boolean, Enum, ForeignKey, Index, String, Text, func, true
 from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -28,6 +28,7 @@ class Message(TimestampMixin, Base):
         Enum("text", "greeting", "generation_error"), default="text", server_default="text",
     )
     content: Mapped[str] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"))
+    error_code: Mapped[str | None] = mapped_column(String(3))
     is_current: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     conversation: Mapped[Conversation] = relationship(lazy="raise")
 

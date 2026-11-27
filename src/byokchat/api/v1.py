@@ -1,6 +1,7 @@
 from cursedapi.fastapi import CursedAPI
 
 from byokchat.api import system
+from byokchat.api.codes import register_application_codes
 from byokchat.auth import routes as auth
 from byokchat.bots import routes as bots
 from byokchat.conversations import routes as conversations
@@ -10,13 +11,26 @@ from byokchat.providers import routes as providers
 from byokchat.version import VERSION
 
 
+class ChatAPI(CursedAPI):
+    async def map_error(self, ctx, exc):
+        error = await super().map_error(ctx, exc)
+        if (
+            error is not None and ctx.resource is not None
+            and ctx.operation in {"create", "update", "delete"}
+            and ("ids" in ctx.path_params or ctx.request.url.path.endswith("/bulk"))
+        ):
+            error.details.setdefault("code", error.code.code)
+        return error
+
+
 def create_api(settings, session_factory):
-    api = CursedAPI(
+    api = ChatAPI(
         spec_version="1.2", principal=auth.principal, session_factory=session_factory,
         title="BYOK Chat API", version=VERSION, base_url="/v1",
         authentication="Use an access JWT in Authorization: Bearer for protected operations. "
         "POST /auth/refresh accepts a refresh JWT in the same header.",
     )
+    register_application_codes(api)
     api.app.state.settings = settings
     api.app.state.session_factory = session_factory
 

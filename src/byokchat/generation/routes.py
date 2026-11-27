@@ -3,10 +3,11 @@ from cursedapi.auth import Policy
 from cursedapi.fastapi import ResponseSpec
 from pydantic import BaseModel
 
-from byokchat.api.responses import bearer_errors
+from byokchat.api.responses import application_errors, bearer_errors
 from byokchat.generation.schemas import GenerationOptions, SendMessage
 from byokchat.generation.service import GenerationError, run
 from byokchat.messages.schemas import MessageRead
+from byokchat.providers.client import PROVIDER_CONNECTION_CODES
 
 
 class Authenticated(Policy):
@@ -45,26 +46,33 @@ def register(api):
             payload, ctx.request.headers.get("idempotency-key"), target,
         )
         metadata = {"idempotency_replay": True} if result.replay else {}
-        if result.failed:
+        if result.failure_code:
             return ctx.respond(
-                "generation_failed", data=result.data,
+                result.failure_code, data=result.data,
                 message=result.data["assistant_message"]["content"], metadata=metadata,
             )
         return ctx.respond("generated", data=result.data, metadata=metadata)
 
     generation_errors = {
         **bearer_errors(),
-        "not_found": ResponseSpec("OBJECT_NOT_FOUND", "Conversation or provider not found."),
+        "invalid_id": ResponseSpec("OBJECT_NOT_FOUND", "Invalid conversation or message identifier."),
         "idempotency_conflict": ResponseSpec("IDEMPOTENCY_CONFLICT", "The key conflicts with a previous request."),
         "invalid_generation": ResponseSpec("VALIDATION_ERROR", "Invalid message, model, token budget or options."),
-        "generation_failed": ResponseSpec(
-            "BAD_GATEWAY", "Generation failed. Returns the saved user message and assistant error message.",
-            GenerationData,
+        **application_errors(
+            "GENERATION_IN_PROGRESS", "GENERATION_INACTIVE", "GENERATION_RESULT_REMOVED",
+            "MODEL_UNAVAILABLE", "MODEL_LIMITS_MISSING", "OUTPUT_LIMIT_EXCEEDED",
+            "INPUT_CONTEXT_TOO_LARGE", "TOKENIZER_UNSUPPORTED", "IDEMPOTENCY_KEY_INVALID",
+            "CHAT_CONVERSATION_NOT_FOUND", "CHAT_PROVIDER_NOT_FOUND",
+        ),
+        **application_errors(
+            *PROVIDER_CONNECTION_CODES, "PROVIDER_EMPTY_RESPONSE", "PROVIDER_OUTPUT_LIMIT_UNSUPPORTED",
+            "GENERATION_INTERRUPTED", schema=GenerationData,
         ),
     }
     retry_description = (
         "Reuse the same Idempotency-Key header and body to retrieve an existing result. "
-        "On a replay the response includes metadata.idempotency_replay."
+        "On a replay the response includes metadata.idempotency_replay. "
+        "Provider failures include the saved user message and an assistant error message with error_code."
     )
 
     @api.action(
@@ -73,7 +81,6 @@ def register(api):
         description=retry_description,
         responses={
             "generated": ResponseSpec("CREATED", "User message and assistant reply saved.", GenerationData),
-            "conflict": ResponseSpec("CONFLICT", "There is already an active generation."),
             **generation_errors,
         },
     )
@@ -86,8 +93,11 @@ def register(api):
         description=retry_description,
         responses={
             "generated": ResponseSpec("CREATED", "The original user message and newly saved reply.", GenerationData),
-            "conflict": ResponseSpec("CONFLICT", "A generation is active or the selected reply cannot be replaced."),
             **generation_errors,
+            **application_errors(
+                "REGENERATION_REQUIRES_MAIN", "REPLY_NOT_LATEST", "SOURCE_MESSAGE_DELETED",
+                "REGENERATION_NOT_SUPPORTED", "CHAT_MESSAGE_NOT_FOUND",
+            ),
         },
     )
     async def regenerate(ctx, payload):

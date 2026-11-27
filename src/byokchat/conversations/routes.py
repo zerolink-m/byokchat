@@ -5,6 +5,7 @@ from cursedapi.resources import Relation
 from cursedapi.sqlalchemy import SQLAlchemyBackend
 from sqlalchemy import select
 
+from byokchat.api.responses import document_crud_errors
 from byokchat.bots.models import Bot
 from byokchat.bots.routes import visible_bots
 from byokchat.bots.schemas import BotSummary
@@ -51,6 +52,7 @@ def register(api):
             "updated_at": FilterField(int, {"==", ">=", "<="}),
         },
     )
+    document_crud_errors(api, resource, delete=("GENERATION_IN_PROGRESS",))
 
     @resource.hook("before_create")
     async def from_bot(ctx, values):

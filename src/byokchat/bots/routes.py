@@ -7,7 +7,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import or_
 from starlette.responses import Response
 
-from byokchat.api.responses import bearer_errors
+from byokchat.api.responses import application_errors, bearer_errors, document_crud_errors
 from byokchat.bots.avatar import AVATAR_TYPES, AvatarUnavailable, fetch_avatar
 from byokchat.bots.models import Bot
 from byokchat.bots.schemas import BotCreate, BotRead, BotUpdate
@@ -39,7 +39,7 @@ def _prepare_values(ctx, values):
             if len(values["avatar_url"]) > 2048:
                 raise OutboundURLError("Avatar URL is too long.")
         except OutboundURLError as exc:
-            raise CursedError(ctx.codes.VALIDATION_ERROR, "Invalid avatar URL.") from exc
+            raise CursedError(ctx.codes.AVATAR_URL_INVALID) from exc
     if values.get("generation_settings") is not None:
         values["generation_settings"] = {
             key: value for key, value in values["generation_settings"].items() if value is not None
@@ -71,6 +71,8 @@ def register(api):
             "added_at": FilterField(int, {"==", ">=", "<="}),
         },
     )
+    avatar_errors = ("AVATAR_URL_INVALID",)
+    document_crud_errors(api, resource, create=avatar_errors, update=avatar_errors)
 
     @resource.hook("before_create")
     async def assign_owner(ctx, values):
@@ -89,7 +91,7 @@ def register(api):
             **bearer_errors(),
             "invalid_id": ResponseSpec("INVALID_REQUEST", "Invalid bot identifier."),
             "not_found": ResponseSpec("OBJECT_NOT_FOUND", "No accessible bot avatar was found."),
-            "upstream_error": ResponseSpec("BAD_GATEWAY", "The upstream image is unavailable or invalid."),
+            **application_errors("AVATAR_UNAVAILABLE"),
         },
     )
     async def avatar(ctx):
@@ -107,7 +109,7 @@ def register(api):
         try:
             media_type, content = await fetch_avatar(source)
         except AvatarUnavailable as exc:
-            raise CursedError(ctx.codes.BAD_GATEWAY, "Avatar image is unavailable.") from exc
+            raise CursedError(ctx.codes.AVATAR_UNAVAILABLE) from exc
         return ctx.respond(media_type, response=Response(
             content,
             media_type=media_type,

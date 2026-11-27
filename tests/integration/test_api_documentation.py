@@ -41,12 +41,18 @@ async def test_custom_responses_are_documented():
         response = responses[status]["content"]["application/json"]["schema"]
         assert set(response["properties"]["data"].get("properties", {})) == fields
         if "assistant_message" in fields:
-            failed = responses["502"]["content"]["application/json"]["schema"]
-            assert set(failed["properties"]["data"]["properties"]) == fields
-            assert {variant["code"] for variant in responses["409"]["x-cursedapi-variants"]} == {"234", "250"}
+            failures = {variant["code"]: variant["schema"]
+                        for variant in responses["502"]["x-cursedapi-variants"]}
+            assert set(failures["403"]["properties"]["data"]["properties"]) == fields
+            conflicts = {variant["code"] for variant in responses["409"]["x-cursedapi-variants"]}
+            assert {"250", "384", "397", "398"} <= conflicts
+            if path.endswith("/regenerate"):
+                assert {"385", "386", "387", "420"} <= conflicts
 
     avatar = schema["paths"]["/bots/{object_id}/avatar"]["get"]["responses"]
     images = avatar["200"]["content"]
     assert set(images) == {"image/avif", "image/gif", "image/jpeg", "image/png", "image/webp"}
     assert all(media["schema"]["format"] == "binary" for media in images.values())
     assert "application/json" in avatar["502"]["content"]
+    edit = schema["paths"]["/conversations/{parent_id}/messages/{object_id}"]["patch"]
+    assert {"390", "391"} <= {v["code"] for v in edit["responses"]["403"]["x-cursedapi-variants"]}

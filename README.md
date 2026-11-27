@@ -36,6 +36,8 @@ WHERE email = 'admin@example.com';
 
 JSON-тела имеют форму `{"data": ...}`. Защищённые запросы передают access в `Authorization: Bearer <access_token>`.
 
+Фронтенд выбирает перевод и действие по строковому полю `code`. Прикладные сценарии перечислены в [таблице кодов ошибок](docs/error-codes.md) и в OpenAPI. В сохранённом сообщении об ошибке генерации тот же код доступен в `error_code`.
+
 | Шаг | Запрос | Что передать в `data` |
 | --- | --- | --- |
 | Регистрация | `POST /v1/auth/register` | `{"email":"reader@example.com","password":"длинный пароль"}` |

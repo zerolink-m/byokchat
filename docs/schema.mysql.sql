@@ -96,6 +96,7 @@ CREATE TABLE messages (
 	`role` ENUM('user','assistant') NOT NULL,
 	kind ENUM('text','greeting','generation_error') NOT NULL DEFAULT 'text',
 	content MEDIUMTEXT NOT NULL,
+	error_code VARCHAR(3),
 	is_current BOOL NOT NULL DEFAULT true,
 	added_at BIGINT UNSIGNED NOT NULL,
 	updated_at BIGINT UNSIGNED NOT NULL,

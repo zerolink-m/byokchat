@@ -8,11 +8,11 @@ from cursedapi.sqlalchemy import SQLAlchemyBackend
 from sqlalchemy import select
 from sqlalchemy.exc import InvalidRequestError
 
-from byokchat.api.responses import bearer_errors
+from byokchat.api.responses import application_errors, bearer_errors, document_crud_errors
 from byokchat.db.base import unix_now
 from byokchat.outbound.urls import OutboundURLError, validate_url
 from byokchat.providers.catalog import effective_catalog
-from byokchat.providers.client import ProviderError, discover_models
+from byokchat.providers.client import PROVIDER_CONNECTION_CODES, ProviderError, discover_models
 from byokchat.providers.models import Provider
 from byokchat.providers.schemas import CatalogData, ProviderCreate, ProviderPatch, ProviderRead
 from byokchat.providers.service import apply_model_settings, merge_catalog
@@ -44,7 +44,7 @@ async def _validate_endpoint(ctx, base_url, *, allow_private):
         return await validate_url(base_url, allow_private=allow_private, provider=True)
     except OutboundURLError as exc:
         raise CursedError(
-            ctx.codes.VALIDATION_ERROR, details={"fields": {"base_url": {"error": str(exc)}}},
+            ctx.codes.PROVIDER_URL_REJECTED, details={"fields": {"base_url": {"error": str(exc)}}},
         ) from exc
 
 
@@ -53,7 +53,7 @@ def _catalog_with_settings(ctx, current, submitted):
         return apply_model_settings(current, submitted)
     except ValueError as exc:
         raise CursedError(
-            ctx.codes.VALIDATION_ERROR, details={"fields": {"models": {"error": str(exc)}}},
+            ctx.codes.PROVIDER_MODEL_SETTINGS_INVALID, details={"fields": {"models": {"error": str(exc)}}},
         ) from exc
 
 
@@ -95,6 +95,8 @@ def register(api):
             "response_type": FilterField("string", {"==", "!="}),
         },
     )
+    settings_errors = ("PROVIDER_URL_REJECTED", "PROVIDER_MODEL_SETTINGS_INVALID")
+    document_crud_errors(api, resource, create=settings_errors, update=settings_errors)
 
     @resource.hook("before_create")
     async def prepare_create(ctx, values):
@@ -167,7 +169,7 @@ def register(api):
             "catalog": ResponseSpec("SUCCESS", "Updated catalog with manual model settings preserved.", CatalogData),
             **catalog_errors,
             "provider_changed": ResponseSpec("STALE_DATA", "The provider configuration changed during synchronization."),
-            "upstream_error": ResponseSpec("EXTERNAL_API_UNAVAILABLE", "The provider catalog could not be loaded."),
+            **application_errors(*PROVIDER_CONNECTION_CODES, "PROVIDER_CATALOG_INVALID"),
         },
     )
     async def sync_models(ctx):
@@ -176,7 +178,7 @@ def register(api):
         try:
             discovered = await discover_models(provider, allow_private=allow_private, timeout=_timeout(ctx))
         except ProviderError as exc:
-            raise CursedError(ctx.codes.EXTERNAL_API_UNAVAILABLE, str(exc)) from exc
+            raise CursedError(ctx.codes[exc.code], str(exc)) from exc
 
         baseline = (provider.base_url, provider.auth_key)
         try:

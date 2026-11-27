@@ -5,6 +5,7 @@ from cursedapi.fastapi import CursedAPI
 from fastapi import FastAPI, Request
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from byokchat.api.codes import register_application_codes
 from byokchat.db.base import Base
 from byokchat.providers import routes, service
 from byokchat.providers.models import Provider
@@ -44,6 +45,7 @@ async def test_provider_crud_is_owner_scoped_and_manual_models_survive_refresh(m
         monkeypatch.setattr(routes, "validate_url", validate_endpoint)
         monkeypatch.setattr(routes, "discover_models", discover)
         api = CursedAPI(spec_version="1.2", principal=principal, session_factory=sessions)
+        register_application_codes(api)
         api.app.state.settings = SimpleNamespace(provider_timeout_seconds=2)
         routes.register(api)
         app = FastAPI()
@@ -93,6 +95,8 @@ async def test_provider_crud_is_owner_scoped_and_manual_models_survive_refresh(m
             assert remote["catalog"]["max_output_tokens"] == 5000
 
             discovered = None
+            failed = await client.post(path + "/models/refresh")
+            assert failed.status_code == 502 and failed.json()["code"] == "418"
             response = await client.post("/v1/providers", json={
                 "data": {"provider": {
                     "base_url": "https://example.com/no-catalog/v1", "models": {"manual": {}},

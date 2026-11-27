@@ -97,7 +97,7 @@ async def test_generation_replay_failure_and_retry_after_bot_deletion(api, monke
     async def generate(provider, model, messages, options, **kwargs):
         calls.append(messages)
         if len(calls) == 2:
-            raise provider_client.ProviderError("Provider request timed out.")
+            raise provider_client.ProviderError(code="PROVIDER_TIMEOUT")
         return "I found the map." if len(calls) == 1 else long_reply
 
     monkeypatch.setattr(provider_client, "generate", generate)
@@ -117,8 +117,15 @@ async def test_generation_replay_failure_and_retry_after_bot_deletion(api, monke
     first_id = first["data"]["assistant_message"]["id"]
     regen = f"{path}/{first_id}/regenerate"
     error = await call(api, "POST", regen, status=502, token=access, data=selection, key="failed")
+    assert error["code"] == "403"
     assert error["data"]["assistant_message"]["kind"] == "generation_error"
+    assert error["data"]["assistant_message"]["error_code"] == error["code"]
     assert error["data"]["assistant_message"]["content"].startswith("GENERATION ERROR:")
+    repeated_error = await call(api, "POST", regen, status=502, token=access, data=selection, key="failed")
+    assert repeated_error["code"] == error["code"]
+    assert repeated_error["metadata"]["idempotency_replay"]
+    stored_error = await call(api, "GET", f"{path}/{error['data']['assistant_message']['id']}", token=access)
+    assert stored_error["data"]["message"]["error_code"] == "403"
     retry = await call(api, "POST", regen, status=201, token=access, data=selection, key="retry")
     assert retry["data"]["assistant_message"]["content"] == long_reply
     versions = await call(api, "GET", f"/conversations/{conversation}/message-versions", token=access)
@@ -147,7 +154,8 @@ async def test_parallel_send_and_lazy_memory(api, monkeypatch):
     first = asyncio.create_task(call(api, "POST", path, status=201, token=access, data=body))
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
-        await call(api, "POST", path, status=409, token=access, data=body)
+        blocked = await call(api, "POST", path, status=409, token=access, data=body)
+        assert blocked["code"] == "384"
     finally:
         release.set()
         await first
@@ -176,15 +184,15 @@ async def test_reply_variants_share_position_and_only_main_can_regenerate(api, m
         }))["data"]
 
     async def regenerate(message, *, status=201):
-        return (await call(api, "POST", f"{path}/{message['id']}/regenerate",
-                           status=status, token=access, data=selection))["data"]
+        return await call(api, "POST", f"{path}/{message['id']}/regenerate",
+                          status=status, token=access, data=selection)
 
     first = (await send("First question."))["assistant_message"]
-    second = (await regenerate(first))["assistant_message"]
-    third = (await regenerate(second))["assistant_message"]
+    second = (await regenerate(first))["data"]["assistant_message"]
+    third = (await regenerate(second))["data"]["assistant_message"]
     assert {item["variant_group_id"] for item in (first, second, third)} == {first["id"]}
     assert first["position"] == second["position"] == third["position"]
-    await regenerate(first, status=409)
+    assert (await regenerate(first, status=409))["code"] == "385"
     await call(api, "POST", f"{path}/{first['id']}/activate", token=access)
     await call(api, "POST", f"{path}/{first['id']}/activate", token=access)
     assert len(calls) == 3
@@ -192,8 +200,8 @@ async def test_reply_variants_share_position_and_only_main_can_regenerate(api, m
     assert variants["main_message"]["id"] == first["id"]
     assert {item["id"] for item in variants["alternatives"]} == {second["id"], third["id"]}
     assert all(not item["is_current"] for item in variants["alternatives"])
-    await regenerate(third, status=409)
-    fourth = (await regenerate(first))["assistant_message"]
+    assert (await regenerate(third, status=409))["code"] == "385"
+    fourth = (await regenerate(first))["data"]["assistant_message"]
     assert fourth["is_current"] and fourth["variant_group_id"] == first["variant_group_id"]
 
     later = await send("Later question.")
@@ -202,11 +210,21 @@ async def test_reply_variants_share_position_and_only_main_can_regenerate(api, m
     assert [item["id"] for item in messages][-3:] == [
         second["id"], later["user_message"]["id"], later["assistant_message"]["id"],
     ]
-    await regenerate(second, status=409)
+    assert (await regenerate(second, status=409))["code"] == "386"
     await send("Final question.")
     context = [item["content"] for item in calls[-1]]
     assert context.index("Reply 2") < context.index("Later question.")
     assert not {"Reply 1", "Reply 3", "Reply 4"}.intersection(context)
+    response = await api.patch(
+        f"/v1{path}/bulk/{messages[0]['id']},{second['id']}",
+        headers={"Authorization": f"Bearer {access}"},
+        json={"data": {"messages": [{"content": "One"}, {"content": "Two"}]},
+              "options": {"partial_allowed": True}},
+    )
+    assert response.status_code == 200, response.text
+    partial = response.json()["data"]["messages"]
+    assert partial["failed"][0]["error"]["code"] == "390"
+    assert partial["succeeded"][0]["id"] == second["id"]
 
 
 async def test_openrouter_catalog_enables_generation_without_manually_entered_limits(api, monkeypatch):
@@ -250,3 +268,8 @@ async def test_openrouter_catalog_enables_generation_without_manually_entered_li
                                           "content": "Test automatic settings."}})
     assert result["data"]["assistant_message"]["content"] == "Imported model works."
     assert len(requests) == 3
+    unavailable = await call(
+        api, "POST", f"/conversations/{conversation}/messages", status=422, token=token,
+        data={"message": {"provider_id": imported["id"], "model": "not-listed", "content": "test"}},
+    )
+    assert unavailable["code"] == "392"

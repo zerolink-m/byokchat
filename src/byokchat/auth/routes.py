@@ -3,7 +3,7 @@ from cursedapi.auth import Policy
 from cursedapi.fastapi import ResponseSpec
 from fastapi import Request
 
-from byokchat.api.responses import EmptyData, bearer_errors
+from byokchat.api.responses import EmptyData, application_errors, bearer_errors
 from byokchat.auth import service
 from byokchat.auth.schemas import (
     AccessTokenData, Credentials, Login, LoginTokenData, PasswordChange, RefreshTokenData,
@@ -37,10 +37,14 @@ async def principal(request: Request) -> Identity | None:
 def register(api):
     @api.map_exception(AuthFailure)
     def authentication_error(ctx, exc):
+        code = ctx.codes[exc.code]
+        headers = {"Cache-Control": "no-store"}
+        if code.http_status == 401:
+            headers["WWW-Authenticate"] = "Bearer"
         return CursedError(
-            getattr(ctx.codes, exc.code),
+            code,
             exc.message,
-            headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+            headers=headers,
         )
 
     @api.action(
@@ -48,7 +52,7 @@ def register(api):
         responses={
             "registered": ResponseSpec("CREATED", "Account and session created. Returns only a refresh token.",
                                        RefreshTokenData),
-            "email_conflict": ResponseSpec("CONFLICT", "The email is already registered."),
+            **application_errors("ACCOUNT_EMAIL_TAKEN"),
         },
     )
     async def register_account(ctx, credentials):
@@ -61,7 +65,7 @@ def register(api):
         "POST", "/auth/login", input_schema=Login, summary="Log in",
         responses={
             "logged_in": ResponseSpec("AUTHORIZED", "Session created. Returns both tokens.", LoginTokenData),
-            "invalid_credentials": ResponseSpec("TOKEN_ERROR", "Incorrect email or password."),
+            **application_errors("LOGIN_CREDENTIALS_INVALID"),
         },
     )
     async def login(ctx, credentials):
@@ -91,7 +95,7 @@ def register(api):
         responses={
             "changed": ResponseSpec("PASSWORD_CHANGED", "Password changed and other sessions revoked.", EmptyData),
             **bearer_errors(),
-            "invalid_token": ResponseSpec("TOKEN_ERROR", "Invalid access token or incorrect current password."),
+            **application_errors("CURRENT_PASSWORD_INCORRECT"),
         },
     )
     async def password(ctx, credentials):

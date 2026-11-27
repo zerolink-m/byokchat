@@ -6,6 +6,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from byokchat.api.codes import register_application_codes
 from byokchat.auth.routes import principal, register
 from byokchat.db.base import unix_now
 from byokchat.sessions.models import Session
@@ -27,6 +28,7 @@ async def auth_api():
         await db.run_sync(Session.__table__.create)
 
     api = CursedAPI(spec_version="1.2", principal=principal, session_factory=factory)
+    register_application_codes(api)
     api.app.state.settings = Settings(
         database_url="mysql+asyncmy://dbuser:dbpass@localhost/byokchat", jwt_secret=SECRET,
     )
@@ -67,6 +69,8 @@ async def test_register_refresh_records_session_and_revoke_denies_both_tokens(au
     client, _ = auth_api
     assert (await client.get("/v1/users/me")).status_code == 401
     refresh = await sign_up(client)
+    duplicate = await client.post("/v1/auth/register", json=payload("reader@example.com"))
+    assert duplicate.status_code == 409 and duplicate.json()["code"] == "414"
     assert (await client.get("/v1/users/me", headers=bearer(refresh))).status_code == 401
 
     response = await client.post("/v1/auth/refresh", headers={
@@ -98,7 +102,8 @@ async def test_register_refresh_records_session_and_revoke_denies_both_tokens(au
     assert second.json()["data"]["session"]["user_agent"] is None
     assert (await client.delete(session_url, headers=bearer(access))).status_code == 200
     assert (await client.get("/v1/users/me", headers=bearer(access))).status_code == 401
-    assert (await client.post("/v1/auth/refresh", headers=bearer(refresh))).status_code == 401
+    revoked = await client.post("/v1/auth/refresh", headers=bearer(refresh))
+    assert revoked.status_code == 401 and revoked.json()["code"] == "415"
 
 
 async def test_session_scope_and_expired_session_cleanup(auth_api):
@@ -118,7 +123,7 @@ async def test_session_scope_and_expired_session_cleanup(auth_api):
         ))
     response = await client.post("/v1/auth/refresh", headers=bearer(other_refresh))
     assert response.status_code == 401
-    assert response.json()["code"] == "170"
+    assert response.json()["code"] == "416"
     assert await cleanup_sessions(factory) == 1
 
 
@@ -137,13 +142,15 @@ async def test_password_change_requires_old_password_and_keeps_current_session(a
         "data": {"old_password": "incorrect", "new_password": new_password},
     })
     assert wrong.status_code == 401
+    assert wrong.json()["code"] == "413"
     changed = await client.patch("/v1/auth/password", headers=bearer(access), json={
         "data": {"old_password": PASSWORD, "new_password": new_password},
     })
     assert changed.status_code == 200
     assert (await client.get("/v1/users/me", headers=bearer(access))).status_code == 200
     assert (await client.get("/v1/users/me", headers=bearer(other["access_token"]))).status_code == 401
-    assert (await client.post("/v1/auth/login", json=payload(email))).status_code == 401
+    invalid = await client.post("/v1/auth/login", json=payload(email))
+    assert invalid.status_code == 401 and invalid.json()["code"] == "412"
     assert (await client.post("/v1/auth/login", json=payload(email, new_password))).status_code == 200
 
 

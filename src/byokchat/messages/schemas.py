@@ -20,6 +20,7 @@ class MessageRead(BaseModel):
     role: Literal["user", "assistant"]
     kind: Literal["text", "greeting", "generation_error"]
     content: str
+    error_code: Annotated[str, Field(pattern=r"^[0-9]{3}$")] | None = None
     is_current: bool
     added_at: int
     updated_at: int

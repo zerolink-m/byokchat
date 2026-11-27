@@ -11,6 +11,10 @@ class OutboundURLError(ValueError):
     """The target is invalid, unsafe or does not resolve."""
 
 
+class OutboundDestinationBlocked(OutboundURLError):
+    """The resolved destination does not pass the network policy."""
+
+
 def normalize_url(value: str, *, provider: bool = False) -> str:
     if not value or "\\" in value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
         raise OutboundURLError("Expected an absolute HTTP or HTTPS URL.")
@@ -71,7 +75,7 @@ async def _resolve(url: httpx.URL, allow_private: bool) -> str:
         raise OutboundURLError("The destination could not be resolved.") from exc
     unique = list(dict.fromkeys(address[4][0] for address in addresses))
     if not unique or any(not _allowed(address, allow_private) for address in unique):
-        raise OutboundURLError("The destination is outside the allowed network.")
+        raise OutboundDestinationBlocked("The destination is outside the allowed network.")
     # A client and its connection pool are reserved for one origin.
     return next((address for address in unique if ":" not in address), unique[0])
 

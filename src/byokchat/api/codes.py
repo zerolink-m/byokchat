@@ -1,0 +1,51 @@
+APP_CODES = {
+    "GENERATION_IN_PROGRESS": ("384", 409, "A generation is already in progress in this conversation."),
+    "REGENERATION_REQUIRES_MAIN": ("385", 409, "Only the main reply variant can be regenerated."),
+    "REPLY_NOT_LATEST": ("386", 409, "Only the latest reply can be regenerated."),
+    "SOURCE_MESSAGE_DELETED": ("387", 409, "The original user message was deleted."),
+    "NO_REPLY_VARIANTS": ("388", 409, "This message has no reply variants."),
+    "VARIANT_NOT_SELECTABLE": ("389", 409, "Only saved assistant replies can be selected."),
+    "GREETING_IMMUTABLE": ("390", 403, "The greeting is read-only."),
+    "MESSAGE_NOT_EDITABLE": ("391", 403, "Only assistant replies can be edited."),
+    "MODEL_UNAVAILABLE": ("392", 422, "The selected model is not available."),
+    "MODEL_LIMITS_MISSING": ("393", 422, "Configure the model token limits before generating."),
+    "OUTPUT_LIMIT_EXCEEDED": ("394", 422, "The output limit exceeds the configured model budget."),
+    "INPUT_CONTEXT_TOO_LARGE": ("395", 422, "The prompt and latest message exceed the input token budget."),
+    "TOKENIZER_UNSUPPORTED": ("396", 422, "The model tokenizer is not supported."),
+    "GENERATION_INACTIVE": ("397", 409, "The generation is no longer active."),
+    "GENERATION_RESULT_REMOVED": ("398", 409, "The result of this request is no longer available."),
+    "IDEMPOTENCY_KEY_INVALID": ("399", 422, "Idempotency-Key must be at most 128 bytes."),
+    "PROVIDER_UNREACHABLE": ("400", 502, "The provider could not be reached."),
+    "PROVIDER_AUTH_FAILED": ("401", 502, "The provider refused authentication or access."),
+    "PROVIDER_RATE_LIMITED": ("402", 502, "The provider rate limit was reached."),
+    "PROVIDER_TIMEOUT": ("403", 502, "The provider request timed out."),
+    "PROVIDER_INVALID_RESPONSE": ("404", 502, "The provider returned an invalid response."),
+    "PROVIDER_EMPTY_RESPONSE": ("405", 502, "The provider returned no text."),
+    "PROVIDER_REQUEST_REJECTED": ("406", 502, "The provider rejected the request."),
+    "PROVIDER_OUTPUT_LIMIT_UNSUPPORTED": ("407", 502, "The model's output limit is incompatible with this provider API."),
+    "PROVIDER_URL_REJECTED": ("408", 422, "The provider URL is invalid or outside the allowed network."),
+    "PROVIDER_MODEL_SETTINGS_INVALID": ("409", 422, "The requested model settings are invalid."),
+    "AVATAR_URL_INVALID": ("410", 422, "Invalid avatar URL."),
+    "AVATAR_UNAVAILABLE": ("411", 502, "The upstream image is unavailable or invalid."),
+    "LOGIN_CREDENTIALS_INVALID": ("412", 401, "Incorrect email or password."),
+    "CURRENT_PASSWORD_INCORRECT": ("413", 401, "Incorrect current password."),
+    "ACCOUNT_EMAIL_TAKEN": ("414", 409, "The email is already registered."),
+    "SESSION_INVALIDATED": ("415", 401, "The session was revoked or no longer exists."),
+    "SESSION_IDLE_EXPIRED": ("416", 401, "The session has expired due to inactivity."),
+    "PROVIDER_CATALOG_INVALID": ("417", 502, "The provider returned an invalid model catalog."),
+    "PROVIDER_REQUEST_FAILED": ("418", 502, "The provider request failed."),
+    "GENERATION_INTERRUPTED": ("419", 502, "The generation was interrupted."),
+    "REGENERATION_NOT_SUPPORTED": ("420", 409, "This message type cannot be regenerated."),
+    "PROVIDER_QUOTA_EXHAUSTED": ("421", 502, "The provider reported insufficient credits or quota."),
+    "PROVIDER_DESTINATION_BLOCKED": ("422", 502, "The provider destination is outside the allowed network."),
+    "CHAT_PROVIDER_NOT_FOUND": ("423", 404, "The selected provider is not accessible."),
+    "CHAT_CONVERSATION_NOT_FOUND": ("424", 404, "The conversation is not accessible."),
+    "CHAT_MESSAGE_NOT_FOUND": ("425", 404, "The message is not accessible."),
+}
+
+APP_CODE_NAMES = {entry[0]: name for name, entry in APP_CODES.items()}
+
+
+def register_application_codes(api):
+    for name, (number, status, detail) in APP_CODES.items():
+        api.codes.register(name, number, detail, status)

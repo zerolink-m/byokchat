@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import select
 
+from byokchat.api.codes import APP_CODES, APP_CODE_NAMES
 from byokchat.conversations.models import Conversation
 from byokchat.db.base import unix_now
 from byokchat.generation.context import ContextError, TokenBudget, build_context, tokenizer_for
@@ -25,7 +26,7 @@ class GenerationError(Exception):
 
 class GenerationBusy(GenerationError):
     def __init__(self):
-        super().__init__("CONFLICT", "A generation is already in progress in this conversation.")
+        super().__init__("GENERATION_IN_PROGRESS", "A generation is already in progress in this conversation.")
 
 
 MAX_TEXT_BYTES = 65535
@@ -39,7 +40,7 @@ def fit_text(content: str) -> str:
 def message_data(message: Message) -> dict:
     return {name: getattr(message, name) for name in (
         "id", "conversation_id", "reply_to_id", "role", "kind", "content",
-        "is_current", "variant_group_id", "position", "added_at", "updated_at",
+        "error_code", "is_current", "variant_group_id", "position", "added_at", "updated_at",
     )}
 
 
@@ -63,7 +64,7 @@ class Plan:
 @dataclass
 class Result:
     data: dict
-    failed: bool
+    failure_code: str | None = None
     replay: bool = False
 
 
@@ -82,13 +83,13 @@ async def ensure_idle(session, conversation_id):
 def budgets_and_options(provider, model, incoming, defaults):
     stored = provider.models.get(model)
     if stored is None or stored.get("available", True) is False:
-        raise GenerationError("VALIDATION_ERROR", "The selected model is not available.")
+        raise GenerationError("MODEL_UNAVAILABLE", "The selected model is not available.")
     configuration = effective_settings(stored, provider.response_type)
     context = configuration.get("context_window")
     max_input = configuration.get("max_input_tokens")
     max_output = configuration.get("max_output_tokens")
     if not all(isinstance(value, int) and value > 0 for value in (context, max_input, max_output)):
-        raise GenerationError("VALIDATION_ERROR", "Configure the model token limits before generating.")
+        raise GenerationError("MODEL_LIMITS_MISSING", "Configure the model token limits before generating.")
     options = {name: value for name, value in (defaults or {}).items() if value is not None}
     options.update(incoming)
     default_output = max_output
@@ -96,7 +97,7 @@ def budgets_and_options(provider, model, incoming, defaults):
         default_output = min(max_output, DEFAULT_IMPORTED_OUTPUT_TOKENS)
     output = options.get("max_output_tokens", default_output)
     if output > max_output or output >= context:
-        raise GenerationError("VALIDATION_ERROR", "The output limit exceeds the configured model budget.")
+        raise GenerationError("OUTPUT_LIMIT_EXCEEDED", "The output limit exceeds the configured model budget.")
     options["max_output_tokens"] = output
     if configuration.get("output_limit_parameter") is not None:
         options["output_limit_parameter"] = configuration["output_limit_parameter"]
@@ -122,10 +123,11 @@ async def previous_result(session, row, fingerprint):
     user_message = await session.get(Message, row.user_message_id) if row.user_message_id else None
     response = await session.get(Message, row.response_message_id) if row.response_message_id else None
     if user_message is None or response is None:
-        raise GenerationError("IDEMPOTENCY_CONFLICT", "The result of this request is no longer available.")
+        raise GenerationError("GENERATION_RESULT_REMOVED", "The result of this request is no longer available.")
+    failure_code = APP_CODE_NAMES.get(response.error_code, "PROVIDER_REQUEST_FAILED") if row.state == "failed" else None
     return Result({
         "user_message": message_data(user_message), "assistant_message": message_data(response)
-    }, row.state == "failed", replay=True)
+    }, failure_code, replay=True)
 
 
 async def start(session_factory, settings, identity, conversation_id, payload, key, target_id=None):
@@ -137,7 +139,7 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
         conversation = await locked_conversation(session, conversation_id)
         is_admin = identity.role == "admin"
         if conversation is None or (conversation.user_id != identity.id and not is_admin):
-            raise GenerationError("OBJECT_NOT_FOUND", "Conversation not found.")
+            raise GenerationError("CHAT_CONVERSATION_NOT_FOUND", "Conversation not found.")
         previous = await session.scalar(select(GenerationRequest).where(
             GenerationRequest.conversation_id == conversation_id,
             GenerationRequest.idempotency_key == key,
@@ -148,7 +150,7 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
 
         provider = await session.get(Provider, payload.provider_id)
         if provider is None or provider.user_id != identity.id:
-            raise GenerationError("OBJECT_NOT_FOUND", "Provider not found.")
+            raise GenerationError("CHAT_PROVIDER_NOT_FOUND", "Provider not found.")
         incoming = payload.model_dump(
             include={"temperature", "top_p", "max_output_tokens"}, exclude_none=True
         )
@@ -158,7 +160,7 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
                 conversation.generation_settings_snapshot,
             )
         except ContextError as error:
-            raise GenerationError("VALIDATION_ERROR", str(error)) from None
+            raise GenerationError("TOKENIZER_UNSUPPORTED", str(error)) from None
 
         replace_id = None
         memory = conversation.memory
@@ -170,13 +172,20 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
             session.add(user_message)
             await session.flush()
         else:
+            target = await session.get(Message, target_id)
+            if target is None or target.conversation_id != conversation_id:
+                raise GenerationError("CHAT_MESSAGE_NOT_FOUND", "Message not found.")
+            if target.role != "assistant" or target.kind == "greeting":
+                raise GenerationError("REGENERATION_NOT_SUPPORTED", "This message type cannot be regenerated.")
+            if not target.is_current:
+                raise GenerationError("REGENERATION_REQUIRES_MAIN", "Only the main reply variant can be regenerated.")
             latest = await latest_message(session, conversation_id)
-            if latest is None or latest.id != target_id or latest.role != "assistant" or latest.kind == "greeting":
-                raise GenerationError("CONFLICT", "Only the main variant of the latest reply can be regenerated.")
-            user_message = await session.get(Message, latest.reply_to_id) if latest.reply_to_id else None
+            if latest is None or latest.id != target.id:
+                raise GenerationError("REPLY_NOT_LATEST", "Only the latest reply can be regenerated.")
+            user_message = await session.get(Message, target.reply_to_id) if target.reply_to_id else None
             if user_message is None or user_message.conversation_id != conversation_id:
-                raise GenerationError("CONFLICT", "The original user message was deleted.")
-            replace_id = latest.id
+                raise GenerationError("SOURCE_MESSAGE_DELETED", "The original user message was deleted.")
+            replace_id = target.id
             if memory_through_id is not None and user_message.position <= memory_through_id:
                 memory, memory_through_id = "", None
 
@@ -187,7 +196,7 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
                 build_context, conversation.system_prompt, "", [], last_message, budget
             )
         except ContextError as error:
-            raise GenerationError("VALIDATION_ERROR", str(error)) from None
+            raise GenerationError("INPUT_CONTEXT_TOO_LARGE", str(error)) from None
         now = unix_now()
         request = GenerationRequest(
             conversation_id=conversation_id, idempotency_key=key, request_hash=fingerprint,
@@ -285,16 +294,17 @@ async def generate(plan, settings):
         allow_private=plan.allow_private, timeout=settings.provider_timeout_seconds,
     )
     if not answer.strip():
-        raise client.ProviderError("The provider returned an empty response.")
+        raise client.ProviderError(code="PROVIDER_EMPTY_RESPONSE")
     return answer, new_memory
 
 
-async def finish(session_factory, plan, content, memory=None, *, failed=False):
+async def finish(session_factory, plan, content, memory=None, *, failure_code=None):
+    failed = failure_code is not None
     async with session_factory.begin() as session:
         conversation = await locked_conversation(session, plan.conversation_id)
         row = await session.get(GenerationRequest, plan.request_id, with_for_update=True)
         if conversation is None or row is None or row.state != "running":
-            raise GenerationError("CONFLICT", "The generation is no longer active.")
+            raise GenerationError("GENERATION_INACTIVE", "The generation is no longer active.")
         user_message = await session.get(Message, plan.user_message_id)
         replaced = await session.get(Message, plan.replace_id) if plan.replace_id else None
         if replaced:
@@ -305,6 +315,7 @@ async def finish(session_factory, plan, content, memory=None, *, failed=False):
             variant_group_id=replaced.position if replaced else None,
             role="assistant", kind="generation_error" if failed else "text",
             content=fit_text(content) if failed else content,
+            error_code=APP_CODES[failure_code][0] if failed else None,
             is_current=not failed or not replaced or replaced.kind == "generation_error",
         )
         session.add(response)
@@ -326,13 +337,13 @@ async def finish(session_factory, plan, content, memory=None, *, failed=False):
         await session.flush()
         return Result({
             "user_message": message_data(user_message), "assistant_message": message_data(response)
-        }, failed)
+        }, failure_code)
 
 
 async def run(session_factory, settings, identity, conversation_id, payload, idempotency_key, target_id=None):
     key = idempotency_key.encode("utf-8") if idempotency_key else uuid.uuid4().hex.encode()
     if not 1 <= len(key) <= 128:
-        raise GenerationError("VALIDATION_ERROR", "Idempotency-Key must be at most 128 bytes.")
+        raise GenerationError("IDEMPOTENCY_KEY_INVALID", "Idempotency-Key must be at most 128 bytes.")
     plan = await start(session_factory, settings, identity, conversation_id, payload, key, target_id)
     if isinstance(plan, Result):
         return plan
@@ -342,11 +353,14 @@ async def run(session_factory, settings, identity, conversation_id, payload, ide
                                        2 * settings.provider_timeout_seconds + 5)):
             content, memory = await generate(plan, settings)
     except (client.ProviderError, TimeoutError) as error:
-        message = str(error) if isinstance(error, client.ProviderError) else "The provider timed out."
-        return await finish(session_factory, plan, "GENERATION ERROR: " + message, failed=True)
+        provider_error = error if isinstance(error, client.ProviderError) else client.ProviderError(code="PROVIDER_TIMEOUT")
+        return await finish(
+            session_factory, plan, "GENERATION ERROR: " + str(provider_error), failure_code=provider_error.code,
+        )
     except asyncio.CancelledError:
         await asyncio.shield(finish(
-            session_factory, plan, "GENERATION ERROR: The request was interrupted.", failed=True
+            session_factory, plan, "GENERATION ERROR: The request was interrupted.",
+            failure_code="GENERATION_INTERRUPTED",
         ))
         raise
     return await finish(session_factory, plan, content, memory)
@@ -372,6 +386,7 @@ async def recover_abandoned(session_factory):
                     variant_group_id=latest.position if latest and latest.reply_to_id == row.user_message_id else None,
                     role="assistant", kind="generation_error",
                     content="GENERATION ERROR: The request was interrupted.",
+                    error_code=APP_CODES["GENERATION_INTERRUPTED"][0],
                     is_current=latest is not None and latest.id == row.user_message_id,
                 )
                 session.add(message)
