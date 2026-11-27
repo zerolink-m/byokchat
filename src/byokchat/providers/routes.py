@@ -11,6 +11,7 @@ from sqlalchemy.exc import InvalidRequestError
 from byokchat.api.responses import bearer_errors
 from byokchat.db.base import unix_now
 from byokchat.outbound.urls import OutboundURLError, validate_url
+from byokchat.providers.catalog import effective_catalog
 from byokchat.providers.client import ProviderError, discover_models
 from byokchat.providers.models import Provider
 from byokchat.providers.schemas import CatalogData, ProviderCreate, ProviderPatch, ProviderRead
@@ -134,7 +135,7 @@ def register(api):
             try:
                 discovered = await discover_models(target, allow_private=allow_private, timeout=_timeout(ctx))
             except ProviderError:
-                values["models"] = merge_catalog(models, set())
+                values["models"] = merge_catalog(models, {})
                 values["models_synced_at"] = None
             else:
                 values["models"] = merge_catalog(models, discovered)
@@ -155,7 +156,10 @@ def register(api):
     )
     async def list_models(ctx):
         provider = await _provider(ctx)
-        return ctx.respond("catalog", data={"models": provider.models, "models_synced_at": provider.models_synced_at})
+        return ctx.respond("catalog", data={
+            "models": effective_catalog(provider.models, provider.response_type),
+            "models_synced_at": provider.models_synced_at,
+        })
 
     @api.action(
         "POST", "/providers/{provider_id:int}/models/refresh", resource=resource, summary="Refresh a model catalog",
@@ -184,6 +188,9 @@ def register(api):
         provider.models = merge_catalog(provider.models, discovered)
         provider.models_synced_at = unix_now()
         await ctx.session.commit()
-        return ctx.respond("catalog", data={"models": provider.models, "models_synced_at": provider.models_synced_at})
+        return ctx.respond("catalog", data={
+            "models": effective_catalog(provider.models, provider.response_type),
+            "models_synced_at": provider.models_synced_at,
+        })
 
     return resource

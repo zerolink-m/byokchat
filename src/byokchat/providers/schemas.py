@@ -1,13 +1,14 @@
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from typing_extensions import NotRequired, TypedDict
 
 from byokchat.outbound.urls import normalize_url
+from byokchat.providers.catalog import MAX_TOKEN_LIMIT, effective_catalog
 
 ResponseType = Literal["chat_completions", "responses", "completions"]
 ModelID = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\s]+$")]
-NonzeroTokens = Annotated[int, Field(gt=0, le=10_000_000)]
+NonzeroTokens = Annotated[int, Field(gt=0, le=MAX_TOKEN_LIMIT)]
 
 
 class ModelSettings(BaseModel):
@@ -33,6 +34,21 @@ class ModelSettings(BaseModel):
         return self
 
 
+class CatalogMetadata(TypedDict, total=False):
+    name: str
+    description: str
+    context_window: NonzeroTokens
+    max_input_tokens: NonzeroTokens
+    max_output_tokens: NonzeroTokens
+    supported_parameters: list[str]
+    endpoints: list[str]
+    input_modalities: list[str]
+    output_modalities: list[str]
+    tokenizer_label: str
+    pricing: dict[str, str]
+    default_parameters: dict[str, int | float]
+
+
 class CatalogModelData(TypedDict):
     type: Literal["manual", "discovered"]
     available: bool
@@ -43,6 +59,7 @@ class CatalogModelData(TypedDict):
     output_limit_parameter: NotRequired[Literal[
         "max_completion_tokens", "max_tokens", "max_output_tokens", "none",
     ] | None]
+    catalog: NotRequired[CatalogMetadata]
 
 
 class CatalogData(BaseModel):
@@ -76,6 +93,12 @@ class ProviderPatch(ProviderCreate):
 class ProviderRead(ProviderCreate):
     id: int
     user_id: int
+    models: dict[str, CatalogModelData]
     models_synced_at: int | None
     added_at: int
     updated_at: int
+
+    @field_validator("models", mode="before")
+    @classmethod
+    def resolve_models(cls, models: dict, info: ValidationInfo) -> dict:
+        return effective_catalog(models, info.data.get("response_type"))

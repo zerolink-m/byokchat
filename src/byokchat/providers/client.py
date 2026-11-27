@@ -7,6 +7,7 @@ import httpx
 from openai import APIError, APIStatusError, APITimeoutError, AsyncOpenAI
 
 from byokchat.outbound.urls import OutboundURLError, guarded_client
+from byokchat.providers.catalog import extract_metadata
 
 
 class ProviderEndpoint(Protocol):
@@ -54,13 +55,13 @@ async def _client(
 
 async def discover_models(
     provider: ProviderEndpoint, *, allow_private: bool = False, timeout: float = 60,
-) -> set[str]:
+) -> dict[str, dict]:
     async with _client(provider, allow_private=allow_private, timeout=timeout) as client:
         page = await client.models.list()
         data = getattr(page, "data", None)
         if not isinstance(data, list):
             raise ProviderError("The provider returned an invalid model catalog.")
-        ids = set()
+        models = {}
         for item in data:
             model_id = getattr(item, "id", None)
             if (
@@ -68,10 +69,10 @@ async def discover_models(
                 and 0 < len(model_id) <= 64
                 and all(not char.isspace() and ord(char) >= 32 and ord(char) != 127 for char in model_id)
             ):
-                ids.add(model_id)
-            if len(ids) == 5000:
+                models[model_id] = extract_metadata(item.model_dump())
+            if len(models) == 5000:
                 break
-        return ids
+        return models
 
 
 def _generation_options(provider: ProviderEndpoint, model: str, options: dict) -> dict[str, Any]:

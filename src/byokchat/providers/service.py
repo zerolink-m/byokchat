@@ -9,16 +9,23 @@ from byokchat.providers.models import Provider
 from byokchat.users.models import User
 
 
-def merge_catalog(current: dict, discovered: set[str]) -> dict:
+def merge_catalog(current: dict, discovered: dict[str, dict]) -> dict:
     entries = {
         model_id: {**settings, "available": model_id in discovered}
         if settings.get("type") == "discovered" else {**settings}
         for model_id, settings in current.items()
     }
-    for model_id in sorted(discovered - current.keys()):
-        if len(entries) == 5000:
-            break
-        entries[model_id] = {"type": "discovered", "available": True}
+    for model_id in sorted(discovered):
+        if model_id not in entries:
+            if len(entries) == 5000:
+                continue
+            entries[model_id] = {"type": "discovered", "available": True}
+        entry = entries[model_id]
+        if entry.get("type") == "discovered":
+            if discovered[model_id]:
+                entry["catalog"] = discovered[model_id]
+            else:
+                entry.pop("catalog", None)
     return entries
 
 
@@ -30,8 +37,10 @@ def apply_model_settings(current: dict, submitted: dict) -> dict:
             if existing.get("type") != "discovered":
                 raise ValueError("New models must have type manual.")
             entries[model_id] = {**settings, "available": existing.get("available", True)}
+            if "catalog" in existing:
+                entries[model_id]["catalog"] = existing["catalog"]
         else:
-            entries[model_id] = {**settings, "available": True}
+            entries[model_id] = {**settings, "type": "manual", "available": True}
     if len(entries) > 5000:
         raise ValueError("A provider can have at most 5000 models.")
     return entries

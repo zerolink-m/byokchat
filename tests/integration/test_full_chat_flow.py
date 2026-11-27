@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import httpx
@@ -205,3 +207,46 @@ async def test_reply_variants_share_position_and_only_main_can_regenerate(api, m
     context = [item["content"] for item in calls[-1]]
     assert context.index("Reply 2") < context.index("Later question.")
     assert not {"Reply 1", "Reply 3", "Reply 4"}.intersection(context)
+
+
+async def test_openrouter_catalog_enables_generation_without_manually_entered_limits(api, monkeypatch):
+    requests = []
+
+    def upstream(request):
+        requests.append(request)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"object": "list", "data": [{
+                "id": "test-model", "name": "Imported model", "context_length": 1_000_000,
+                "top_provider": {"context_length": 900_000, "max_completion_tokens": 65536},
+                "supported_parameters": ["temperature", "max_tokens"],
+                "default_parameters": {"temperature": 1},
+                "architecture": {"tokenizer": "Other", "output_modalities": ["text"]},
+                "pricing": {"prompt": "0", "completion": "0"},
+            }]})
+        assert request.url.path == "/v1/chat/completions"
+        payload = json.loads(request.content)
+        assert payload["max_tokens"] == 4096
+        assert "max_completion_tokens" not in payload
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Imported model works."}}]})
+
+    @asynccontextmanager
+    async def guarded_client(*args, **kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            yield client
+
+    monkeypatch.setattr(provider_client, "guarded_client", guarded_client)
+    monkeypatch.setattr(provider_routes, "discover_models", provider_client.discover_models)
+    token, _, conversation, selection = await setup_chat(api)
+    imported = (await call(api, "POST", "/providers", status=201, token=token, data={
+        "provider": {"base_url": "https://93.184.216.34/v1"},
+    }))["data"]["provider"]
+    model = imported["models"][selection["model"]]
+    assert model["context_window"] == model["max_input_tokens"] == 900_000
+    assert model["max_output_tokens"] == 65_536
+    assert model["catalog"]["tokenizer_label"] == "Other"
+    assert model["catalog"]["pricing"]["prompt"] == "0"
+    result = await call(api, "POST", f"/conversations/{conversation}/messages", status=201, token=token,
+                        data={"message": {"provider_id": imported["id"], "model": selection["model"],
+                                          "content": "Test automatic settings."}})
+    assert result["data"]["assistant_message"]["content"] == "Imported model works."
+    assert len(requests) == 3

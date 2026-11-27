@@ -30,13 +30,13 @@ def test_catalog_preserves_manual_collisions_and_discovered_configuration():
         "manual": {"type": "manual", "max_output_tokens": 123},
         "old": {"type": "discovered", "context_window": 8192},
     }
-    result = merge_catalog(entries, {"manual", "new"})
+    result = merge_catalog(entries, {"manual": {"context_window": 42}, "new": {}})
     assert result == {
         "manual": {"type": "manual", "max_output_tokens": 123},
         "old": {"type": "discovered", "context_window": 8192, "available": False},
         "new": {"type": "discovered", "available": True},
     }
-    assert merge_catalog(result, {"old"})["old"] == {
+    assert merge_catalog(result, {"old": {}})["old"] == {
         "type": "discovered", "context_window": 8192, "available": True,
     }
 

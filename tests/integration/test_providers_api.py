@@ -32,7 +32,9 @@ async def test_provider_crud_is_owner_scoped_and_manual_models_survive_refresh(m
             assert not kwargs["allow_private"]
             return value
 
-        discovered = {"existing", "remote"}
+        discovered = {"existing": {"context_window": 4096}, "remote": {
+            "context_window": 12000, "max_output_tokens": 3000, "supported_parameters": ["max_tokens"],
+        }}
 
         async def discover(*args, **kwargs):
             if discovered is None:
@@ -61,18 +63,34 @@ async def test_provider_crud_is_owner_scoped_and_manual_models_survive_refresh(m
             assert provider["auth_key"] == "private-key"
             assert provider["models"]["existing"]["type"] == "manual"
             assert provider["models"]["remote"]["type"] == "discovered"
+            assert provider["models"]["remote"]["max_input_tokens"] == 12000
+            assert provider["models"]["remote"]["max_output_tokens"] == 3000
+            assert provider["models"]["remote"]["output_limit_parameter"] == "max_tokens"
             path = f"/v1/providers/{provider['id']}"
             assert (await client.get(path, headers={"x-user": "2"})).status_code == 404
             assert (await client.get(path + "/models", headers={"x-user": "2"})).status_code == 404
             assert (await client.get(path + "/models")).status_code == 200
 
-            discovered = {"existing"}
+            discovered = {"existing": {}}
             response = await client.post(path + "/models/refresh")
             assert response.status_code == 200, response.text
             models = response.json()["data"]["models"]
             assert models["existing"]["type"] == "manual"
             assert models["existing"]["context_window"] == 8192
             assert models["remote"]["available"] is False
+
+            patch = await client.patch(path, json={"data": {"provider": {"models": {
+                "existing": {"context_window": 8192},
+                "remote": {"type": "discovered", "max_output_tokens": 512},
+            }}}})
+            assert patch.status_code == 200, patch.text
+            assert patch.json()["data"]["provider"]["models"]["remote"]["catalog"]["max_output_tokens"] == 3000
+            discovered = {"existing": {}, "remote": {"context_window": 14000, "max_output_tokens": 5000}}
+            refreshed = await client.post(path + "/models/refresh")
+            assert refreshed.status_code == 200, refreshed.text
+            remote = refreshed.json()["data"]["models"]["remote"]
+            assert remote["context_window"] == 14000 and remote["max_output_tokens"] == 512
+            assert remote["catalog"]["max_output_tokens"] == 5000
 
             discovered = None
             response = await client.post("/v1/providers", json={
@@ -107,7 +125,7 @@ async def test_scheduled_discovery_uses_owner_role_and_skips_fresh_catalog(monke
 
         async def discover(target, *, allow_private, timeout):
             calls.append((target.id, allow_private))
-            return {"manual", "new"}
+            return {"manual": {}, "new": {}}
 
         monkeypatch.setattr(service, "discover_models", discover)
         await service.refresh_catalogs(sessions, interval_seconds=3600)

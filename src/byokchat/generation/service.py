@@ -13,6 +13,7 @@ from byokchat.generation.memory import fit_memory, prepare_update
 from byokchat.generation.models import GenerationRequest
 from byokchat.messages.models import Message
 from byokchat.providers import client
+from byokchat.providers.catalog import effective_settings
 from byokchat.providers.models import Provider
 
 
@@ -28,6 +29,7 @@ class GenerationBusy(GenerationError):
 
 
 MAX_TEXT_BYTES = 65535
+DEFAULT_IMPORTED_OUTPUT_TOKENS = 4096
 
 
 def fit_text(content: str) -> str:
@@ -78,9 +80,10 @@ async def ensure_idle(session, conversation_id):
 
 
 def budgets_and_options(provider, model, incoming, defaults):
-    configuration = provider.models.get(model)
-    if configuration is None or configuration.get("available", True) is False:
+    stored = provider.models.get(model)
+    if stored is None or stored.get("available", True) is False:
         raise GenerationError("VALIDATION_ERROR", "The selected model is not available.")
+    configuration = effective_settings(stored, provider.response_type)
     context = configuration.get("context_window")
     max_input = configuration.get("max_input_tokens")
     max_output = configuration.get("max_output_tokens")
@@ -88,7 +91,10 @@ def budgets_and_options(provider, model, incoming, defaults):
         raise GenerationError("VALIDATION_ERROR", "Configure the model token limits before generating.")
     options = {name: value for name, value in (defaults or {}).items() if value is not None}
     options.update(incoming)
-    output = options.get("max_output_tokens", max_output)
+    default_output = max_output
+    if stored.get("catalog") and stored.get("max_output_tokens") is None:
+        default_output = min(max_output, DEFAULT_IMPORTED_OUTPUT_TOKENS)
+    output = options.get("max_output_tokens", default_output)
     if output > max_output or output >= context:
         raise GenerationError("VALIDATION_ERROR", "The output limit exceeds the configured model budget.")
     options["max_output_tokens"] = output
