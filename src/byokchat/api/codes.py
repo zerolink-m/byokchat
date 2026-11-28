@@ -41,6 +41,7 @@ APP_CODES = {
     "CHAT_PROVIDER_NOT_FOUND": ("423", 404, "The selected provider is not accessible."),
     "CHAT_CONVERSATION_NOT_FOUND": ("424", 404, "The conversation is not accessible."),
     "CHAT_MESSAGE_NOT_FOUND": ("425", 404, "The message is not accessible."),
+    "ACCOUNT_NSFW_MODE_DISABLED": ("426", 403, "Enable NSFW mode on the account before changing it for a conversation."),
 }
 
 APP_CODE_NAMES = {entry[0]: name for name, entry in APP_CODES.items()}

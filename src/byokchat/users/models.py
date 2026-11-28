@@ -1,4 +1,4 @@
-from sqlalchemy import Enum, String, UniqueConstraint
+from sqlalchemy import Boolean, Enum, String, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from byokchat.db.base import ID, Base, TimestampMixin
@@ -16,3 +16,4 @@ class User(TimestampMixin, Base):
     role: Mapped[str] = mapped_column(
         Enum("admin", "user", name="user_role"), default="user", server_default="user",
     )
+    nsfw_mode: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())

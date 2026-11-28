@@ -27,6 +27,7 @@ async def test_custom_responses_are_documented():
         ("post", "/auth/refresh", "200"): {"access_token"},
         ("patch", "/auth/password", "200"): set(),
         ("get", "/users/me", "200"): {"user"},
+        ("patch", "/users/me", "200"): {"user"},
         ("get", "/providers/{provider_id}/models", "200"): {"models", "models_synced_at"},
         ("post", "/providers/{provider_id}/models/refresh", "200"): {"models", "models_synced_at"},
         ("post", "/conversations/{parent_id}/messages", "201"): {"user_message", "assistant_message"},
@@ -56,3 +57,5 @@ async def test_custom_responses_are_documented():
     assert "application/json" in avatar["502"]["content"]
     edit = schema["paths"]["/conversations/{parent_id}/messages/{object_id}"]["patch"]
     assert {"390", "391"} <= {v["code"] for v in edit["responses"]["403"]["x-cursedapi-variants"]}
+    settings = schema["paths"]["/conversations/{object_id}"]["patch"]
+    assert "426" in {v["code"] for v in settings["responses"]["403"]["x-cursedapi-variants"]}

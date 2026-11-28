@@ -52,3 +52,4 @@
 | `423` | 404 | `CHAT_PROVIDER_NOT_FOUND` | The selected provider is not accessible. |
 | `424` | 404 | `CHAT_CONVERSATION_NOT_FOUND` | The conversation is not accessible. |
 | `425` | 404 | `CHAT_MESSAGE_NOT_FOUND` | The message is not accessible. |
+| `426` | 403 | `ACCOUNT_NSFW_MODE_DISABLED` | Enable NSFW mode on the account before changing it for a conversation. |

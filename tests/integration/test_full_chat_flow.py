@@ -77,7 +77,7 @@ async def setup_chat(api):
     access = (await call(api, "POST", "/auth/refresh", token=refresh))["data"]["access_token"]
     provider = (await call(api, "POST", "/providers", status=201, token=access, data={
         "provider": {"base_url": "https://93.184.216.34/v1", "models": {
-            "test-model": {"context_window": 700, "max_input_tokens": 600, "max_output_tokens": 100},
+            "test-model": {"context_window": 1050, "max_input_tokens": 900, "max_output_tokens": 100},
         }},
     }))["data"]["provider"]
     bot = (await call(api, "POST", "/bots", status=201, token=access, data={
@@ -112,7 +112,9 @@ async def test_generation_replay_failure_and_retry_after_bot_deletion(api, monke
     assert replay["metadata"]["idempotency_replay"] is True
     assert replay["data"] == first["data"]
     assert len(calls) == 1
-    assert calls[0][0] == {"role": "system", "content": "You are Lina."}
+    assert calls[0][0]["role"] == "system"
+    assert calls[0][0]["content"].startswith("Safe mode is enabled.")
+    assert calls[0][0]["content"].endswith("You are Lina.")
 
     first_id = first["data"]["assistant_message"]["id"]
     regen = f"{path}/{first_id}/regenerate"
@@ -165,6 +167,7 @@ async def test_parallel_send_and_lazy_memory(api, monkeypatch):
     chat = (await call(api, "GET", f"/conversations/{conversation}", token=access))["data"]["conversation"]
     assert chat["memory"] == "Lina is in the library."
     assert any("Lina is in the library." in entry["content"] for entry in calls[-1])
+    assert any("Keep the summary non-graphic" in messages[0]["content"] for messages in calls)
 
 
 async def test_reply_variants_share_position_and_only_main_can_regenerate(api, monkeypatch):
@@ -273,3 +276,61 @@ async def test_openrouter_catalog_enables_generation_without_manually_entered_li
         data={"message": {"provider_id": imported["id"], "model": "not-listed", "content": "test"}},
     )
     assert unavailable["code"] == "392"
+
+
+async def test_nsfw_preference_is_inherited_and_checked_on_generation(api, monkeypatch):
+    prompts = []
+
+    async def generate(provider, model, messages, options, **kwargs):
+        prompts.append(messages[0]["content"])
+        return "The story continues."
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    token, bot, conversation, selection = await setup_chat(api)
+    assert (await call(api, "GET", "/users/me", token=token))["data"]["user"]["nsfw_mode"] is False
+    path = f"/conversations/{conversation}"
+    assert (await call(api, "GET", path, token=token))["data"]["conversation"]["nsfw_mode"] is False
+
+    async def set_account(mode):
+        profile = await call(api, "PATCH", "/users/me", token=token, data={"nsfw_mode": mode})
+        assert profile["data"]["user"]["nsfw_mode"] is mode
+
+    async def set_chat(path, mode, *, status=200):
+        return await call(api, "PATCH", path, token=token, status=status,
+                          data={"conversation": {"nsfw_mode": mode}})
+
+    async def send(path, *, status=201):
+        return await call(api, "POST", path + "/messages", token=token, status=status,
+                          data={"message": {**selection, "content": "Continue the story."}})
+
+    assert (await set_chat(path, True, status=403))["code"] == "426"
+    await set_account(True)
+    await send(path)  # An existing safe conversation keeps its stored preference.
+    assert prompts[-1].startswith("Safe mode is enabled.")
+
+    chat = (await call(api, "POST", "/conversations", status=201, token=token,
+                       data={"conversation": {"bot_id": bot}}))["data"]["conversation"]
+    assert chat["nsfw_mode"] is True
+    inherited_path = f"/conversations/{chat['id']}"
+    response = await send(inherited_path)
+    assert prompts[-1].startswith("Mature themes are allowed within the provider's rules.")
+    assert prompts[-1].endswith("You are Lina.")
+
+    await set_account(False)
+    assert (await set_chat(inherited_path, False, status=403))["code"] == "426"
+    assistant_id = response["data"]["assistant_message"]["id"]
+    await call(api, "POST", f"{inherited_path}/messages/{assistant_id}/regenerate", status=201,
+               token=token, data=selection)
+    assert prompts[-1].startswith("Safe mode is enabled.")
+    saved = (await call(api, "GET", inherited_path, token=token))["data"]["conversation"]
+    assert saved["nsfw_mode"] is True and saved["system_prompt"] == "You are Lina."
+
+    await set_account(True)
+    assert (await set_chat(inherited_path, False))["data"]["conversation"]["nsfw_mode"] is False
+    await send(inherited_path)
+    assert prompts[-1].startswith("Safe mode is enabled.")
+
+    too_large = await call(api, "POST", inherited_path + "/messages", token=token, status=422,
+                           data={"message": {**selection, "content": "x" * 700}})
+    assert too_large["code"] == "395"
+    assert len(prompts) == 4

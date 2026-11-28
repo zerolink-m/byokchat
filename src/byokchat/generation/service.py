@@ -9,6 +9,7 @@ from sqlalchemy import select
 from byokchat.api.codes import APP_CODES, APP_CODE_NAMES
 from byokchat.conversations.models import Conversation
 from byokchat.db.base import unix_now
+from byokchat.generation.content_mode import chat_system_prompt
 from byokchat.generation.context import ContextError, TokenBudget, build_context, tokenizer_for
 from byokchat.generation.memory import fit_memory, prepare_update
 from byokchat.generation.models import GenerationRequest
@@ -16,6 +17,7 @@ from byokchat.messages.models import Message
 from byokchat.providers import client
 from byokchat.providers.catalog import effective_settings
 from byokchat.providers.models import Provider
+from byokchat.users.preferences import account_nsfw_mode
 
 
 class GenerationError(Exception):
@@ -53,7 +55,8 @@ class Plan:
     options: dict
     budget: TokenBudget
     history: list[dict]
-    prompt: str | None
+    prompt: str
+    nsfw_mode: bool
     memory: str
     memory_through_id: int | None
     user_message_id: int
@@ -191,9 +194,11 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
 
         last_message = {"role": "user", "content": user_message.content}
         history = await load_history(session, conversation_id, user_message.position, memory_through_id, budget)
+        nsfw_mode = conversation.nsfw_mode and await account_nsfw_mode(session, conversation.user_id)
+        prompt = chat_system_prompt(conversation.system_prompt, nsfw_mode)
         try:
             await asyncio.to_thread(
-                build_context, conversation.system_prompt, "", [], last_message, budget
+                build_context, prompt, "", [], last_message, budget
             )
         except ContextError as error:
             raise GenerationError("INPUT_CONTEXT_TOO_LARGE", str(error)) from None
@@ -206,7 +211,7 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
         await session.flush()
         return Plan(
             request.id, conversation_id, provider, payload.model, options, budget,
-            [*history, {"id": user_message.id, **last_message}], conversation.system_prompt,
+            [*history, {"id": user_message.id, **last_message}], prompt, nsfw_mode,
             memory, memory_through_id, user_message.id,
             replace_id, is_admin,
         )
@@ -263,7 +268,8 @@ async def generate(plan, settings):
     memory_cap = min(settings.memory_max_tokens, plan.options["max_output_tokens"])
     if split > 0:
         entries = [(item["id"], history[index]) for index, item in enumerate(plan.history[:split])]
-        prepared = await asyncio.to_thread(prepare_update, plan.memory, entries, plan.budget)
+        prepared = await asyncio.to_thread(prepare_update, plan.memory, entries, plan.budget,
+                                           nsfw_mode=plan.nsfw_mode)
         if prepared:
             memory_messages, through_id = prepared
             try:

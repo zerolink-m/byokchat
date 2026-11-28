@@ -1,5 +1,6 @@
 import json
 
+from byokchat.generation.content_mode import SAFE_MEMORY_INSTRUCTION
 from byokchat.generation.context import TokenBudget
 
 
@@ -12,17 +13,15 @@ INSTRUCTIONS = (
 )
 
 
-def prepare_update(previous, entries, budget: TokenBudget, exclude_system_facts=None):
+def prepare_update(previous, entries, budget: TokenBudget, *, nsfw_mode: bool):
     if not entries:
         return None
-    system = {"role": "system", "content": INSTRUCTIONS}
+    system = {"role": "system", "content": INSTRUCTIONS if nsfw_mode else INSTRUCTIONS + SAFE_MEMORY_INSTRUCTION}
     transcript = []
     through = None
 
     def messages(items):
         data = {"previous_memory": previous, "older_messages": items}
-        if exclude_system_facts:
-            data["character_card"] = exclude_system_facts
         return [system, {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
 
     for message_id, message in entries:

@@ -10,8 +10,9 @@ from byokchat.bots.models import Bot
 from byokchat.bots.routes import visible_bots
 from byokchat.bots.schemas import BotSummary
 from byokchat.conversations.models import Conversation
-from byokchat.conversations.schemas import ConversationCreate, ConversationRead
+from byokchat.conversations.schemas import ConversationCreate, ConversationRead, ConversationUpdate
 from byokchat.messages.models import Message
+from byokchat.users.preferences import account_nsfw_mode
 
 
 def conversation_owner(principal):
@@ -37,8 +38,9 @@ def register(api):
         relations={"bot": Relation(BotSummary, scope=lambda ctx: visible_bots(ctx.principal))},
         read_schema=ConversationRead,
         create_schema=ConversationCreate,
+        update_schema=ConversationUpdate,
         policy=ConversationPolicy(),
-        operations={"list", "get", "create", "delete"},
+        operations={"list", "get", "create", "update", "delete"},
         bulk={"get", "create", "delete"},
         partial=True,
         selectable_fields=True,
@@ -52,7 +54,10 @@ def register(api):
             "updated_at": FilterField(int, {"==", ">=", "<="}),
         },
     )
-    document_crud_errors(api, resource, delete=("GENERATION_IN_PROGRESS",))
+    document_crud_errors(
+        api, resource, update=("ACCOUNT_NSFW_MODE_DISABLED", "GENERATION_IN_PROGRESS"),
+        delete=("GENERATION_IN_PROGRESS",),
+    )
 
     @resource.hook("before_create")
     async def from_bot(ctx, values):
@@ -67,6 +72,7 @@ def register(api):
         return {
             **values,
             "user_id": ctx.principal.id,
+            "nsfw_mode": await account_nsfw_mode(ctx.session, ctx.principal.id),
             "system_prompt": bot.system_prompt,
             "generation_settings_snapshot": bot.generation_settings,
             "memory": "",
@@ -88,5 +94,12 @@ def register(api):
         from byokchat.generation.service import ensure_idle
 
         await ensure_idle(ctx.session, conversation.id)
+
+    @resource.override("update")
+    async def update_preference(ctx, conversation, values):
+        if not await account_nsfw_mode(ctx.session, conversation.user_id):
+            raise CursedError(ctx.codes.ACCOUNT_NSFW_MODE_DISABLED)
+        await require_idle(ctx, conversation)
+        return await resource.backend.update(ctx.session, conversation, values)
 
     return resource

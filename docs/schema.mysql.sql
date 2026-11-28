@@ -6,6 +6,7 @@ CREATE TABLE users (
 	email VARCHAR(254) COLLATE utf8mb4_0900_as_ci NOT NULL,
 	password VARCHAR(255) NOT NULL COMMENT 'Argon2id hash',
 	`role` ENUM('admin','user') NOT NULL DEFAULT 'user',
+	nsfw_mode BOOL NOT NULL DEFAULT false,
 	added_at BIGINT UNSIGNED NOT NULL,
 	updated_at BIGINT UNSIGNED NOT NULL,
 	CONSTRAINT pk_users PRIMARY KEY (id),
@@ -71,6 +72,7 @@ CREATE INDEX ix_sessions_user ON sessions (user_id, id);
 CREATE TABLE conversations (
 	id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 	user_id BIGINT UNSIGNED NOT NULL,
+	nsfw_mode BOOL NOT NULL DEFAULT false,
 	bot_id BIGINT UNSIGNED,
 	system_prompt TEXT,
 	memory TEXT NOT NULL,

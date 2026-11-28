@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from byokchat.api.responses import bearer_errors, document_crud_errors
 from byokchat.auth.passwords import hash_password
 from byokchat.users.models import User
-from byokchat.users.schemas import UserCreate, UserPatch, UserRead
+from byokchat.users.schemas import UserCreate, UserPatch, UserRead, UserSettingsUpdate
 
 
 class UserPolicy(Policy):
@@ -37,6 +37,22 @@ def register(api):
             if user is None:
                 raise CursedError(ctx.codes.OBJECT_NOT_FOUND)
         return ctx.respond("profile", data=user)
+
+    @api.action(
+        "PATCH", "/users/me", input_schema=UserSettingsUpdate, backend=backend, transactional=True,
+        summary="Update the current user's content preference",
+        responses={
+            "updated": ResponseSpec("EDITED", "Saved account preferences.", UserRead, response_key="user"),
+            **bearer_errors(),
+            "not_found": ResponseSpec("OBJECT_NOT_FOUND", "The account no longer exists."),
+        },
+    )
+    async def update_profile(ctx, settings):
+        user = await ctx.session.get(User, ctx.principal.id, with_for_update=True)
+        if user is None:
+            raise CursedError(ctx.codes.OBJECT_NOT_FOUND)
+        await backend.update(ctx.session, user, {"nsfw_mode": settings.nsfw_mode})
+        return ctx.respond("updated", data=user)
 
     users = api.add_resource(
         "/users",

@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey, Index, JSON, String, Text
+from sqlalchemy import Boolean, ForeignKey, Index, JSON, String, Text, false
 from sqlalchemy.dialects.mysql import VARCHAR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -12,6 +12,7 @@ class Conversation(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ID, ForeignKey("users.id", ondelete="CASCADE"))
+    nsfw_mode: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     bot_id: Mapped[int | None] = mapped_column(
         ID, ForeignKey("bots.id", ondelete="SET NULL"),
     )
