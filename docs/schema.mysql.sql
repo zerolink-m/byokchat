@@ -7,6 +7,7 @@ CREATE TABLE users (
 	password VARCHAR(255) NOT NULL COMMENT 'Argon2id hash',
 	`role` ENUM('admin','user') NOT NULL DEFAULT 'user',
 	nsfw_mode BOOL NOT NULL DEFAULT false,
+	prompt TEXT,
 	added_at BIGINT UNSIGNED NOT NULL,
 	updated_at BIGINT UNSIGNED NOT NULL,
 	CONSTRAINT pk_users PRIMARY KEY (id),

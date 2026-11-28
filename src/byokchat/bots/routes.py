@@ -31,6 +31,11 @@ class BotPolicy(Policy):
             return Bot.user_id == ctx.principal.id
         return visible_bots(ctx.principal)
 
+    def read_fields(self, ctx, bot):
+        if ctx.principal.role == "admin" or bot.user_id == ctx.principal.id:
+            return None
+        return set(BotRead.model_fields) - {"avatar_source_url"}
+
 
 def _prepare_values(ctx, values):
     if values.get("avatar_url") is not None:

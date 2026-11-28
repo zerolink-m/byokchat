@@ -64,6 +64,9 @@ class BotSummary(BaseModel):
 
 
 class BotRead(BotSummary):
+    avatar_source_url: str | None = Field(
+        validation_alias="avatar_url", description="Original URL, visible to the bot owner and administrators.",
+    )
     system_prompt: str | None
     greeting: str
     generation_settings: GenerationSettings | None

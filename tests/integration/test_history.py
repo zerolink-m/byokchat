@@ -89,6 +89,16 @@ async def test_bot_visibility_greeting_and_prompt_snapshot(history):
     assert (await client.get(f"/v1/bots/{private['id']}", headers=as_user(3))).status_code == 200
     assert (await create_conversation(client, private["id"])).status_code == 404
     assert public["avatar_url"] == f"/v1/bots/{public['id']}/avatar"
+    assert public["avatar_source_url"] == "https://images.example.test/map.png"
+    bot_path = f"/v1/bots/{public['id']}"
+    viewer = await client.get(bot_path, headers=as_user(2))
+    assert "avatar_source_url" not in viewer.json()["data"]["bot"]
+    admin = await client.get(bot_path, headers=as_user(3))
+    assert admin.json()["data"]["bot"]["avatar_source_url"] == public["avatar_source_url"]
+    bot_list = await client.get("/v1/bots", headers=as_user(2))
+    assert all("avatar_source_url" not in bot for bot in bot_list.json()["data"]["bots"])
+    filtered = await client.get(bot_path, headers=as_user(2), params={"fields": "avatar_source_url,avatar_url"})
+    assert filtered.json()["data"]["bot"] == {"avatar_url": public["avatar_url"]}
 
     created = await create_conversation(client, public["id"])
     assert created.status_code == 201, created.text

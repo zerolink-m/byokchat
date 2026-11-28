@@ -334,3 +334,47 @@ async def test_nsfw_preference_is_inherited_and_checked_on_generation(api, monke
                            data={"message": {**selection, "content": "x" * 700}})
     assert too_large["code"] == "395"
     assert len(prompts) == 4
+
+
+async def test_account_prompt_applies_to_existing_chats_and_can_be_cleared(api, monkeypatch):
+    prompts = []
+
+    async def generate(provider, model, messages, options, **kwargs):
+        prompts.append(messages[0]["content"])
+        return "The story continues."
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    token, _, first_id, selection = await setup_chat(api)
+    bot = (await call(api, "POST", "/bots", status=201, token=token, data={"bot": {
+        "name": "Kai", "description": "A scout", "greeting": "Hi!", "system_prompt": "You are Kai.",
+    }}))["data"]["bot"]
+    second_id = (await call(api, "POST", "/conversations", status=201, token=token,
+                            data={"conversation": {"bot_id": bot["id"]}}))["data"]["conversation"]["id"]
+    assert (await call(api, "GET", "/users/me", token=token))["data"]["user"]["prompt"] is None
+    await call(api, "PATCH", "/users/me", token=token, status=422, data={"nsfw_mode": None})
+    account_prompt = "Write a short reply with one atmospheric sentence."
+    profile = (await call(api, "PATCH", "/users/me", token=token,
+                          data={"prompt": account_prompt}))["data"]["user"]
+    assert profile["prompt"] == account_prompt and profile["nsfw_mode"] is False
+
+    async def send(identifier):
+        return await call(api, "POST", f"/conversations/{identifier}/messages", status=201, token=token,
+                          data={"message": {**selection, "content": "What do you see?"}})
+
+    first = await send(first_id)
+    await send(second_id)
+    assert prompts[0].index("Safe mode is enabled.") < prompts[0].index(account_prompt)
+    assert prompts[0].index(account_prompt) < prompts[0].index("You are Lina.")
+    assert account_prompt in prompts[1] and prompts[1].endswith("You are Kai.")
+
+    updated_prompt = "Focus only on what changes in the scene."
+    await call(api, "PATCH", "/users/me", token=token, data={"prompt": updated_prompt})
+    assistant_id = first["data"]["assistant_message"]["id"]
+    await call(api, "POST", f"/conversations/{first_id}/messages/{assistant_id}/regenerate",
+               token=token, status=201, data=selection)
+    assert updated_prompt in prompts[-1] and account_prompt not in prompts[-1]
+
+    cleared = (await call(api, "PATCH", "/users/me", token=token, data={"prompt": None}))["data"]["user"]
+    assert cleared["prompt"] is None and cleared["nsfw_mode"] is False
+    await send(second_id)
+    assert "Account instructions" not in prompts[-1]

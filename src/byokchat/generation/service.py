@@ -17,7 +17,7 @@ from byokchat.messages.models import Message
 from byokchat.providers import client
 from byokchat.providers.catalog import effective_settings
 from byokchat.providers.models import Provider
-from byokchat.users.preferences import account_nsfw_mode
+from byokchat.users.preferences import account_generation_preferences
 
 
 class GenerationError(Exception):
@@ -194,8 +194,9 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
 
         last_message = {"role": "user", "content": user_message.content}
         history = await load_history(session, conversation_id, user_message.position, memory_through_id, budget)
-        nsfw_mode = conversation.nsfw_mode and await account_nsfw_mode(session, conversation.user_id)
-        prompt = chat_system_prompt(conversation.system_prompt, nsfw_mode)
+        account_mode, account_prompt = await account_generation_preferences(session, conversation.user_id)
+        nsfw_mode = conversation.nsfw_mode and account_mode
+        prompt = chat_system_prompt(conversation.system_prompt, nsfw_mode, account_prompt)
         try:
             await asyncio.to_thread(
                 build_context, prompt, "", [], last_message, budget

@@ -42,6 +42,10 @@ APP_CODES = {
     "CHAT_CONVERSATION_NOT_FOUND": ("424", 404, "The conversation is not accessible."),
     "CHAT_MESSAGE_NOT_FOUND": ("425", 404, "The message is not accessible."),
     "ACCOUNT_NSFW_MODE_DISABLED": ("426", 403, "Enable NSFW mode on the account before changing it for a conversation."),
+    "UPLOAD_TOO_LARGE": ("427", 413, "The image must be at most 2 MiB."),
+    "UPLOAD_INVALID_IMAGE": ("428", 422, "The upload must contain one valid, supported image."),
+    "UPLOAD_NAME_COLLISION": ("429", 409, "No file name is available. Retry the upload in a moment."),
+    "UPLOAD_STORAGE_FAILED": ("430", 500, "The uploaded image could not be saved."),
 }
 
 APP_CODE_NAMES = {entry[0]: name for name, entry in APP_CODES.items()}

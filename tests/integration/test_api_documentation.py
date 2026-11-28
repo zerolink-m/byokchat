@@ -36,6 +36,7 @@ async def test_custom_responses_are_documented():
         ("get", "/conversations/{parent_id}/messages/{object_id}/variants", "200"):
             {"main_message", "alternatives"},
         ("post", "/conversations/{parent_id}/messages/{object_id}/activate", "200"): {"message"},
+        ("put", "/files/upload", "201"): {"url"},
     }
     for (method, path, status), fields in expected.items():
         responses = schema["paths"][path][method]["responses"]
@@ -59,3 +60,7 @@ async def test_custom_responses_are_documented():
     assert {"390", "391"} <= {v["code"] for v in edit["responses"]["403"]["x-cursedapi-variants"]}
     settings = schema["paths"]["/conversations/{object_id}"]["patch"]
     assert "426" in {v["code"] for v in settings["responses"]["403"]["x-cursedapi-variants"]}
+    upload = schema["paths"]["/files/upload"]["put"]
+    payload = upload["requestBody"]["content"]
+    assert payload["multipart/form-data"]["schema"]["required"] == ["file"]
+    assert payload["image/png"]["schema"]["format"] == "binary"

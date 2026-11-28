@@ -40,7 +40,7 @@ def register(api):
 
     @api.action(
         "PATCH", "/users/me", input_schema=UserSettingsUpdate, backend=backend, transactional=True,
-        summary="Update the current user's content preference",
+        summary="Update the current user's chat preferences",
         responses={
             "updated": ResponseSpec("EDITED", "Saved account preferences.", UserRead, response_key="user"),
             **bearer_errors(),
@@ -51,7 +51,7 @@ def register(api):
         user = await ctx.session.get(User, ctx.principal.id, with_for_update=True)
         if user is None:
             raise CursedError(ctx.codes.OBJECT_NOT_FOUND)
-        await backend.update(ctx.session, user, {"nsfw_mode": settings.nsfw_mode})
+        await backend.update(ctx.session, user, settings.model_dump(exclude_unset=True))
         return ctx.respond("updated", data=user)
 
     users = api.add_resource(
