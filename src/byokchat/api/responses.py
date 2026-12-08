@@ -21,9 +21,11 @@ def bearer_errors(token: str = "access") -> dict[str, ResponseSpec]:
     }
 
 
-def document_crud_errors(api, resource, **operations: tuple[str, ...]) -> None:
+def document_crud_errors(api, resource, *, bearer: bool = False, **operations: tuple[str, ...]) -> None:
     # cursedapi 0.2 has no public argument for attaching named responses to generated CRUD.
     for methods in api._paths.values():
         for entry in methods.values():
-            if entry.resource is resource and entry.operation in operations:
-                entry.responses.update(application_errors(*operations[entry.operation]))
+            if entry.resource is resource:
+                if bearer:
+                    entry.responses.update(bearer_errors())
+                entry.responses.update(application_errors(*operations.get(entry.operation, ())))

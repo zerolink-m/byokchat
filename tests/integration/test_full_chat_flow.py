@@ -21,6 +21,7 @@ from byokchat.main import create_app
 from byokchat.providers import client as provider_client
 from byokchat.providers import routes as provider_routes
 from byokchat.settings import Settings
+from byokchat.users.models import User
 
 
 @pytest.fixture
@@ -83,7 +84,7 @@ async def setup_chat(api):
     access = (await call(api, "POST", "/auth/refresh", token=refresh))["data"]["access_token"]
     provider = (await call(api, "POST", "/providers", status=201, token=access, data={
         "provider": {"base_url": "https://93.184.216.34/v1", "models": {
-            "test-model": {"context_window": 1600, "max_input_tokens": 1450, "max_output_tokens": 100},
+            "test-model": {"context_window": 1700, "max_input_tokens": 1550, "max_output_tokens": 100},
         }},
     }))["data"]["provider"]
     bot = (await call(api, "POST", "/bots", status=201, token=access, data={
@@ -96,6 +97,108 @@ async def setup_chat(api):
     return access, bot["id"], conversation["id"], {"provider_id": provider["id"], "model": "test-model"}
 
 
+async def test_prompt_templates_are_private_and_can_be_edited_and_deleted(api):
+    token, _, _, _ = await setup_chat(api)
+    other, _, _, _ = await setup_chat(api)
+    other_user = (await call(api, "GET", "/users/me", token=other))["data"]["user"]["id"]
+    path = "/prompt-templates"
+    await call(api, "GET", path, status=401)
+
+    async def create(values, status=201):
+        return await call(api, "POST", path, status=status, token=token, data={"prompt_template": values})
+
+    for fields in ({"name": " "}, {"name": "x" * 129}, {"text": "x" * 16_001}, {"user_id": other_user}):
+        await create({"name": "Details", "text": "Describe the shore.", **fields}, status=422)
+    template = (await create({"name": " Details ", "text": "Describe the shore."}))["data"]["prompt_template"]
+    assert set(template) == {"id", "user_id", "name", "text", "added_at", "updated_at"}
+    assert template["user_id"] != other_user and template["name"] == "Details"
+    target = f"{path}/{template['id']}"
+    assert (await call(api, "GET", target, token=token))["data"]["prompt_template"] == template
+    assert (await call(api, "GET", path, token=token))["data"]["prompt_templates"] == [template]
+
+    async with api._transport.app.state.session_factory.begin() as session:
+        await session.execute(update(User).where(User.id == other_user).values(role="admin"))
+    assert (await call(api, "GET", path, token=other))["data"]["prompt_templates"] == []
+    await call(api, "GET", target, token=other, status=404)
+    await call(api, "PATCH", target, token=other, status=404, data={"prompt_template": {"name": "Hidden"}})
+    await call(api, "DELETE", target, token=other, status=404)
+    await call(api, "PATCH", target, token=token, status=422, data={"prompt_template": {"text": None}})
+    changed = (await call(api, "PATCH", target, token=token, data={
+        "prompt_template": {"text": "Describe it in more detail. 🌊"},
+    }))["data"]["prompt_template"]
+    assert changed["text"] == "Describe it in more detail. 🌊"
+    assert changed["name"] == template["name"] and changed["added_at"] == template["added_at"]
+    assert changed["updated_at"] >= template["updated_at"]
+    await call(api, "DELETE", target, token=token)
+    await call(api, "GET", target, token=token, status=404)
+
+
+async def test_generation_prompt_is_scoped_to_one_request(api, monkeypatch):
+    calls = []
+
+    async def generate(provider, model, messages, options, **kwargs):
+        calls.append(messages)
+        assert "prompt" not in options
+        return "The light moved."
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    token, _, conversation, selection = await setup_chat(api)
+    account_prompt = "Keep the scene dark."
+    await call(api, "PATCH", "/users/me", token=token, data={
+        "prompt": account_prompt, "prompt_rules_default": False, "prompt_rule_overrides": {"short_replies": True},
+    })
+    path = f"/conversations/{conversation}/messages"
+    message = {**selection, "content": "Look across the street."}
+    for invalid in ("  ", "x" * 16_001):
+        await call(api, "POST", path, token=token, status=422, data={"message": {**message, "prompt": invalid}})
+    over_budget = await call(api, "POST", path, token=token, status=422, data={
+        "message": {**message, "prompt": "é" * 800},
+    })
+    assert over_budget["code"] == "395" and not calls
+    assert len((await call(api, "GET", path, token=token))["data"]["messages"]) == 1
+
+    send_prompt, regenerate_prompt, continue_prompt = (
+        "Describe the street.", "Focus on the sound.", "Add a sudden flash.",
+    )
+    body = {"message": {**message, "prompt": send_prompt}}
+    sent = await call(api, "POST", path, token=token, status=201, key="with-prompt", data=body)
+    replay = await call(api, "POST", path, token=token, status=201, key="with-prompt", data=body)
+    assert replay["metadata"]["idempotency_replay"] and replay["data"] == sent["data"]
+    conflict = await call(api, "POST", path, token=token, status=409, key="with-prompt", data={
+        "message": {**message, "prompt": regenerate_prompt},
+    })
+    assert conflict["code"] == "250" and len(calls) == 1
+    assert sent["data"]["user_message"]["content"] == message["content"]
+
+    first = sent["data"]["assistant_message"]["id"]
+    regenerated = await call(api, "POST", f"{path}/{first}/regenerate", token=token, status=201, data={
+        **selection, "prompt": regenerate_prompt,
+    })
+    second = regenerated["data"]["assistant_message"]["id"]
+    continued = await call(api, "POST", f"{path}/{second}/continue", token=token, data={
+        **selection, "prompt": continue_prompt,
+    })
+    assert continued["data"]["message"]["id"] == second
+    assert continued["data"]["message"]["content"] == "The light moved. The light moved."
+
+    plain = await call(api, "POST", path, token=token, status=201, key="no-prompt", data={"message": message})
+    replay = await call(api, "POST", path, token=token, status=201, key="no-prompt", data={
+        "message": {**message, "prompt": None},
+    })
+    assert replay["metadata"]["idempotency_replay"] and replay["data"] == plain["data"]
+    request_prompts = (send_prompt, regenerate_prompt, continue_prompt)
+    for index, messages in enumerate(calls):
+        system = messages[0]["content"]
+        assert system.startswith("Safe mode is enabled.") and system.endswith("You are Lina.")
+        for prompt_index, prompt in enumerate(request_prompts):
+            assert (prompt in system) == (index == prompt_index)
+            assert all(prompt not in entry["content"] for entry in messages[1:])
+        if index < len(request_prompts):
+            assert system.index(request_prompts[index]) < system.index(account_prompt)
+    assert calls[2][0]["content"].index("Output only the new text") < calls[2][0]["content"].index(continue_prompt)
+    assert (await call(api, "GET", "/users/me", token=token))["data"]["user"]["prompt"] == account_prompt
+
+
 async def test_generation_replay_failure_and_retry_after_bot_deletion(api, monkeypatch):
     calls = []
     long_reply = "The map is in my bag. " * 3500
@@ -104,6 +207,8 @@ async def test_generation_replay_failure_and_retry_after_bot_deletion(api, monke
         calls.append(messages)
         if len(calls) == 2:
             raise provider_client.ProviderError(code="PROVIDER_TIMEOUT")
+        if len(calls) == 3:
+            raise provider_client.ProviderError(code="PROVIDER_EMPTY_RESPONSE")
         return "I found the map." if len(calls) == 1 else long_reply
 
     monkeypatch.setattr(provider_client, "generate", generate)
@@ -132,13 +237,76 @@ async def test_generation_replay_failure_and_retry_after_bot_deletion(api, monke
     repeated_error = await call(api, "POST", regen, status=502, token=access, data=selection, key="failed")
     assert repeated_error["code"] == error["code"]
     assert repeated_error["metadata"]["idempotency_replay"]
-    stored_error = await call(api, "GET", f"{path}/{error['data']['assistant_message']['id']}", token=access)
+    ghost = error["data"]["assistant_message"]
+    assert ghost["variant_group_id"] is None
+    error_path = f"{path}/{ghost['id']}"
+    stored_error = await call(api, "GET", error_path, token=access)
     assert stored_error["data"]["message"]["error_code"] == "403"
-    retry = await call(api, "POST", regen, status=201, token=access, data=selection, key="retry")
+    updated = (await call(api, "POST", error_path + "/regenerate", status=502, token=access,
+                          data=selection, key="failed-again"))["data"]["assistant_message"]
+    assert updated["id"] == ghost["id"]
+    assert updated["error_code"] != ghost["error_code"] and updated["content"] != ghost["content"]
+    visible = (await call(api, "GET", path, token=access))["data"]["messages"]
+    assert [item["id"] for item in visible][-2:] == [first_id, ghost["id"]]
+    assert (await call(api, "POST", regen, status=409, token=access, data=selection, key="failed"))["code"] == "398"
+
+    retry = await call(api, "POST", error_path + "/regenerate", status=201, token=access, data=selection, key="retry")
+    assert retry["metadata"]["removed_generation_error_id"] == ghost["id"]
     assert retry["data"]["assistant_message"]["content"] == long_reply
+    assert retry["data"]["assistant_message"]["position"] == first_id
+    await call(api, "GET", error_path, token=access, status=404)
+    replay = await call(api, "POST", error_path + "/regenerate", status=201, token=access, data=selection, key="retry")
+    assert replay["metadata"]["removed_generation_error_id"] == ghost["id"]
+    assert replay["data"] == retry["data"]
     versions = await call(api, "GET", f"/conversations/{conversation}/message-versions", token=access)
     assert [entry["id"] for entry in versions["data"]["messages"]] == [first_id]
     assert all("GENERATION ERROR" not in item["content"] for item in calls[-1])
+
+
+async def test_failed_sends_reuse_one_error_at_the_end_of_the_chat(api, monkeypatch):
+    results = iter(("PROVIDER_TIMEOUT", "PROVIDER_EMPTY_RESPONSE", None, "PROVIDER_TIMEOUT", None))
+
+    async def generate(provider, model, messages, options, **kwargs):
+        assert all("GENERATION ERROR" not in item["content"] for item in messages)
+        failure = next(results)
+        if failure is not None:
+            raise provider_client.ProviderError(code=failure)
+        return "Here is your reply."
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    access, _, conversation, selection = await setup_chat(api)
+    path = f"/conversations/{conversation}/messages"
+
+    async def send(content, status):
+        return await call(api, "POST", path, status=status, token=access, data={
+            "message": {**selection, "content": content},
+        })
+
+    first = (await send("First message.", 502))["data"]
+    second = (await send("Second message.", 502))["data"]
+    first_error, second_error = first["assistant_message"], second["assistant_message"]
+    assert first_error["id"] == second_error["id"]
+    assert first_error["error_code"] != second_error["error_code"]
+    assert second_error["variant_group_id"] is None
+    assert second_error["reply_to_id"] == second["user_message"]["id"]
+    messages = (await call(api, "GET", path, token=access))["data"]["messages"]
+    assert [item["id"] for item in messages[1:]] == [
+        first["user_message"]["id"], second["user_message"]["id"], first_error["id"],
+    ]
+
+    success = await send("Third message.", 201)
+    assert success["metadata"]["removed_generation_error_id"] == first_error["id"]
+    messages = (await call(api, "GET", path, token=access))["data"]["messages"]
+    assert all(item["kind"] != "generation_error" for item in messages)
+    fourth = (await send("Fourth message.", 502))["data"]
+    new_error = fourth["assistant_message"]["id"]
+    recovered = await call(api, "POST", f"{path}/{new_error}/regenerate", status=201, token=access, data=selection)
+    assert recovered["metadata"]["removed_generation_error_id"] == new_error
+    recovered_reply = recovered["data"]["assistant_message"]
+    assert recovered_reply["variant_group_id"] == recovered_reply["id"]
+    assert recovered_reply["reply_to_id"] == fourth["user_message"]["id"]
+    messages = (await call(api, "GET", path, token=access))["data"]["messages"]
+    assert messages[-1] == recovered_reply and all(item["kind"] != "generation_error" for item in messages)
 
 
 async def test_parallel_send_and_lazy_memory(api, monkeypatch):

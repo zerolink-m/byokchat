@@ -73,3 +73,23 @@ async def test_custom_responses_are_documented():
     payload = upload["requestBody"]["content"]
     assert payload["multipart/form-data"]["schema"]["required"] == ["file"]
     assert payload["image/png"]["schema"]["format"] == "binary"
+
+    for path, methods in (
+        ("/prompt-templates", {"get": "200", "post": "201"}),
+        ("/prompt-templates/{object_id}", {"get": "200", "patch": "200", "delete": "200"}),
+    ):
+        for method, status in methods.items():
+            responses = schema["paths"][path][method]["responses"]
+            assert status in responses and "401" in responses
+
+    for suffix in ("", "/{object_id}/regenerate", "/{object_id}/continue"):
+        operation = schema["paths"]["/conversations/{parent_id}/messages" + suffix]["post"]
+        request = operation["requestBody"]["content"]["application/json"]["schema"]["properties"]["data"]
+        if not suffix:
+            request = request["properties"]["message"]
+        if "$ref" in request:
+            request = schema["components"]["schemas"][request["$ref"].split("/")[-1]]
+        prompt = request["properties"]["prompt"]
+        assert {"type": "string", "minLength": 1, "maxLength": 16_000} in prompt["anyOf"]
+        assert {"type": "null"} in prompt["anyOf"]
+        assert "prompt" not in request["required"]

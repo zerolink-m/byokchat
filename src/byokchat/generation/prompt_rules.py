@@ -28,7 +28,11 @@ PROMPT_RULES = MappingProxyType({
     PromptRule.third_person_narration: "Narrate observable actions and reactions in third person.",
     PromptRule.gender_neutral_character: 'Use "the character" or "it" instead of gendered pronouns or descriptions.',
     PromptRule.character_independence: "Keep the character's wants and limits. It may refuse, resist, hesitate or bargain.",
-    PromptRule.advance_scene: "Address the user and advance the scene one concrete step, leaving tension and room to act.",
+    PromptRule.advance_scene: (
+        "Address the user and advance the scene by one meaningful step per reply. "
+        "Group closely connected actions into one continuous moment. "
+        "Pause when the user can react or choose what happens next."
+    ),
     PromptRule.direct_language: "Use plain terms for body parts and acts when relevant. Avoid euphemisms and follow the content mode.",
     PromptRule.scene_continuity: "Keep established details consistent, including locations, possessions and promises.",
     PromptRule.character_knowledge: "Act only on what the character saw, heard or can reasonably infer.",

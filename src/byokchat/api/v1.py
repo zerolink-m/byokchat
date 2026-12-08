@@ -9,6 +9,7 @@ from byokchat.conversations import routes as conversations
 from byokchat.files import routes as files
 from byokchat.generation import routes as generation
 from byokchat.messages import routes as messages
+from byokchat.prompt_templates import routes as prompt_templates
 from byokchat.providers import routes as providers
 from byokchat.version import VERSION
 
@@ -56,6 +57,7 @@ def create_api(settings, session_factory):
     system.register(api)
     auth.register(api)
     providers.register(api)
+    prompt_templates.register(api)
     bots.register(api)
     parent = conversations.register(api)
     messages.register(api, parent)

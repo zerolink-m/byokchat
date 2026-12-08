@@ -92,6 +92,7 @@ class Result:
     data: dict | None
     failure_code: str | None = None
     replay: bool = False
+    removed_error_id: int | None = None
 
 
 async def current_generation(session, conversation_id):
@@ -137,8 +138,17 @@ async def locked_conversation(session, conversation_id):
 
 async def latest_message(session, conversation_id):
     return await session.scalar(select(Message).where(
-        Message.conversation_id == conversation_id, Message.is_current.is_(True)
+        Message.conversation_id == conversation_id,
+        Message.is_current.is_(True),
+        Message.kind != "generation_error",
     ).order_by(Message.position.desc(), Message.id.desc()).limit(1))
+
+
+async def pending_generation_error(session, conversation_id):
+    return await session.scalar(select(Message).where(
+        Message.conversation_id == conversation_id,
+        Message.kind == "generation_error",
+    ).order_by(Message.id.desc()).limit(1))
 
 
 async def previous_result(session, row, fingerprint, operation):
@@ -160,7 +170,7 @@ async def previous_result(session, row, fingerprint, operation):
     failure_code = APP_CODE_NAMES.get(response.error_code, "PROVIDER_REQUEST_FAILED") if row.state == "failed" else None
     return Result({
         "user_message": message_data(user_message), "assistant_message": row.response_snapshot or message_data(response)
-    }, failure_code, replay=True)
+    }, failure_code, replay=True, removed_error_id=row.removed_error_id)
 
 
 async def generation_target(session, conversation_id, target_id, operation):
@@ -179,6 +189,16 @@ async def generation_target(session, conversation_id, target_id, operation):
         valid = target.role == "assistant" and target.kind != "greeting"
     if not valid:
         raise GenerationError(supported, APP_CODES[supported][2])
+    if target.kind == "generation_error":
+        if target.reply_to_id is None:
+            raise GenerationError("SOURCE_MESSAGE_DELETED", APP_CODES["SOURCE_MESSAGE_DELETED"][2])
+        last = await latest_message(session, conversation_id)
+        if last is not None:
+            if last.id == target.reply_to_id:
+                return target
+            if last.role == "assistant" and last.kind == "text" and last.reply_to_id == target.reply_to_id:
+                return last
+        raise GenerationError(latest, APP_CODES[latest][2])
     if not target.is_current:
         raise GenerationError(main, APP_CODES[main][2])
     last = await latest_message(session, conversation_id)
@@ -191,7 +211,11 @@ async def start(
     session_factory, settings, identity, conversation_id, payload, key, target_id=None, *,
     operation=GENERATE, save_replay=False,
 ):
-    request_data = {"target": target_id, "payload": payload.model_dump(mode="json")}
+    request_payload = payload.model_dump(mode="json")
+    if payload.prompt is None:
+        # Preserve retries of requests recorded before the optional prompt was introduced.
+        request_payload.pop("prompt", None)
+    request_data = {"target": target_id, "payload": request_payload}
     if operation == CONTINUE:
         request_data["operation"] = operation
     # Keep the original fingerprint for existing send and regenerate requests.
@@ -235,6 +259,7 @@ async def start(
             last = user_message
         else:
             target = await generation_target(session, conversation_id, target_id, operation)
+            target_id = target.id
             if operation == CONTINUE:
                 last = target
             else:
@@ -251,8 +276,10 @@ async def start(
         history = await load_history(session, conversation_id, last.position, memory_through_id, budget)
         account_mode, account_prompt, rules = await account_generation_preferences(session, conversation.user_id)
         nsfw_mode = conversation.nsfw_mode and account_mode
-        prompt = chat_system_prompt(conversation.system_prompt, nsfw_mode, account_prompt, rules,
-                                    continuing=operation == CONTINUE)
+        prompt = chat_system_prompt(
+            conversation.system_prompt, nsfw_mode, account_prompt, rules,
+            continuing=operation == CONTINUE, request_prompt=payload.prompt,
+        )
         try:
             await asyncio.to_thread(
                 build_context, prompt, "", [], required_messages, budget
@@ -403,8 +430,29 @@ async def finish_continuation(session, row, conversation, plan, content, memory,
     return Result({"message": row.response_snapshot})
 
 
+async def save_generation_error(session, row, content, failure_code, *, is_current):
+    error = await pending_generation_error(session, row.conversation_id)
+    if error is None:
+        error = Message(conversation_id=row.conversation_id, role="assistant", kind="generation_error")
+        session.add(error)
+    else:
+        # An earlier retry key may refer to this row, but its result has been superseded.
+        await session.execute(update(GenerationRequest).where(
+            GenerationRequest.response_message_id == error.id,
+            GenerationRequest.state == "failed",
+        ).values(response_message_id=None, response_snapshot=None))
+    error.reply_to_id = row.user_message_id
+    error.content = fit_text(content)
+    error.error_code = APP_CODES[failure_code][0]
+    error.is_current = is_current
+    error.updated_at = unix_now()
+    await session.flush()
+    row.state = "failed"
+    row.response_message_id = error.id
+    return error
+
+
 async def finish(session_factory, plan, content, memory=None, *, failure_code=None):
-    failed = failure_code is not None
     async with session_factory.begin() as session:
         conversation = await locked_conversation(session, plan.conversation_id)
         row = await session.get(GenerationRequest, plan.request_id, with_for_update=True)
@@ -414,32 +462,42 @@ async def finish(session_factory, plan, content, memory=None, *, failure_code=No
             return await finish_continuation(session, row, conversation, plan, content, memory, failure_code)
         user_message = await session.get(Message, plan.user_message_id)
         replaced = await session.get(Message, plan.target_id) if plan.target_id else None
+        if replaced is not None and replaced.kind == "generation_error":
+            replaced = None
+        row.lease_until = None
+        conversation.updated_at = unix_now()
+        if failure_code is not None:
+            error = await save_generation_error(session, row, content, failure_code, is_current=replaced is None)
+            return Result({
+                "user_message": message_data(user_message), "assistant_message": message_data(error),
+            }, failure_code)
+
+        error = await pending_generation_error(session, plan.conversation_id)
+        if error is not None:
+            row.removed_error_id = error.id
+            await session.delete(error)
         if replaced:
-            if not failed or replaced.kind == "generation_error":
-                replaced.is_current = False
+            replaced.is_current = False
         response = Message(
             conversation_id=plan.conversation_id, reply_to_id=plan.user_message_id,
             variant_group_id=replaced.position if replaced else None,
-            role="assistant", kind="generation_error" if failed else "text",
-            content=fit_text(content) if failed else content,
-            error_code=APP_CODES[failure_code][0] if failed else None,
-            is_current=not failed or not replaced or replaced.kind == "generation_error",
+            role="assistant", kind="text", content=content,
         )
         session.add(response)
         await session.flush()
         if response.variant_group_id is None:
             response.variant_group_id = response.id
-        row.state = "failed" if failed else "succeeded"
+        row.state = "succeeded"
         row.response_message_id = response.id
-        row.lease_until = None
-        conversation.updated_at = unix_now()
-        if not failed:
-            await store_generation_settings(session, conversation, plan, memory)
+        await store_generation_settings(session, conversation, plan, memory)
         await session.flush()
         snapshot = message_data(response)
-        if plan.save_replay and not failed:
+        if plan.save_replay:
             row.response_snapshot = snapshot
-        return Result({"user_message": message_data(user_message), "assistant_message": snapshot}, failure_code)
+        return Result(
+            {"user_message": message_data(user_message), "assistant_message": snapshot},
+            removed_error_id=row.removed_error_id,
+        )
 
 
 async def run(
@@ -490,19 +548,10 @@ async def recover_abandoned(session_factory):
                 row.failure_code = APP_CODES["GENERATION_INTERRUPTED"][0]
             elif row.user_message_id is not None:
                 latest = await latest_message(session, conversation_id)
-                message = Message(
-                    conversation_id=conversation_id, reply_to_id=row.user_message_id,
-                    variant_group_id=latest.position if latest and latest.reply_to_id == row.user_message_id else None,
-                    role="assistant", kind="generation_error",
-                    content="GENERATION ERROR: The request was interrupted.",
-                    error_code=APP_CODES["GENERATION_INTERRUPTED"][0],
+                await save_generation_error(
+                    session, row, "GENERATION ERROR: The request was interrupted.", "GENERATION_INTERRUPTED",
                     is_current=latest is not None and latest.id == row.user_message_id,
                 )
-                session.add(message)
-                await session.flush()
-                if message.variant_group_id is None:
-                    message.variant_group_id = message.id
-                row.response_message_id = message.id
             row.state = "failed"
             row.lease_until = None
             if row.operation != CONTINUE:

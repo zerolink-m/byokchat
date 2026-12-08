@@ -50,6 +50,8 @@ def register(api):
             payload, ctx.request.headers.get("idempotency-key"), target,
         )
         metadata = {"idempotency_replay": True} if result.replay else {}
+        if result.removed_error_id is not None:
+            metadata["removed_generation_error_id"] = result.removed_error_id
         if result.failure_code:
             return ctx.respond(
                 result.failure_code, data=result.data,
@@ -75,7 +77,9 @@ def register(api):
     retry_description = (
         "Reuse the same Idempotency-Key header and body to retrieve an existing result. "
         "On a replay the response includes metadata.idempotency_replay. "
-        "Provider failures include the saved user message and an assistant error message with error_code."
+        "Provider failures return the saved user message and the conversation's current generation error. "
+        "Further failures update the same error message. A successful response removes it and returns its "
+        "ID in metadata.removed_generation_error_id."
     )
 
     @api.action(

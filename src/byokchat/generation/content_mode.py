@@ -21,12 +21,17 @@ SAFE_MEMORY_INSTRUCTION = (
 
 def chat_system_prompt(
     character_prompt: str | None, nsfw_mode: bool, account_prompt: str | None,
-    rules: dict[str, bool], *, continuing: bool = False,
+    rules: dict[str, bool], *, continuing: bool = False, request_prompt: str | None = None,
 ) -> str:
     parts = [ADULT_MODE_PROMPT if nsfw_mode else SAFE_MODE_PROMPT]
     if continuing:
         parts.append(
             "Continue your last assistant reply. Output only the new text, without repeating the existing reply."
+        )
+    if request_prompt:
+        parts.append(
+            "Instructions for this response (subject to the content mode and the requested action, "
+            "above account, style and character instructions):\n" + request_prompt
         )
     style = [
         "Write 20–35 new words for this continuation." if continuing and name == PromptRule.short_replies else rule

@@ -32,6 +32,7 @@ class GenerationRequest(TimestampMixin, Base):
     response_message_id: Mapped[int | None] = mapped_column(
         ID, ForeignKey("messages.id", ondelete="SET NULL")
     )
+    removed_error_id: Mapped[int | None] = mapped_column(ID)
     response_snapshot: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     failure_code: Mapped[str | None] = mapped_column(String(3))
     lease_until: Mapped[int | None] = mapped_column(UNIX_TIME)

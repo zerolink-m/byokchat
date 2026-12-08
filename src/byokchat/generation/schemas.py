@@ -1,4 +1,9 @@
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+
+PromptText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16_000)]
 
 
 class GenerationOptions(BaseModel):
@@ -9,6 +14,7 @@ class GenerationOptions(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=2)
     top_p: float | None = Field(default=None, gt=0, le=1)
     max_output_tokens: int | None = Field(default=None, ge=1)
+    prompt: PromptText | None = Field(default=None, description="System instructions for this generation only.")
 
 
 class SendMessage(GenerationOptions):

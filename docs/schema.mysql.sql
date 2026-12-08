@@ -16,6 +16,19 @@ CREATE TABLE users (
 	CONSTRAINT uq_users_email UNIQUE (email)
 )ENGINE=InnoDB CHARSET=utf8mb4;
 
+CREATE TABLE prompt_templates (
+	id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+	user_id BIGINT UNSIGNED NOT NULL,
+	name VARCHAR(128) NOT NULL,
+	text TEXT NOT NULL,
+	added_at BIGINT UNSIGNED NOT NULL,
+	updated_at BIGINT UNSIGNED NOT NULL,
+	CONSTRAINT pk_prompt_templates PRIMARY KEY (id),
+	CONSTRAINT fk_prompt_templates_user_id_users FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE
+)ENGINE=InnoDB CHARSET=utf8mb4;
+
+CREATE INDEX ix_prompt_templates_user ON prompt_templates (user_id, id);
+
 CREATE TABLE bots (
 	id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 	user_id BIGINT UNSIGNED NOT NULL,
@@ -116,6 +129,8 @@ CREATE INDEX ix_messages_history ON messages (conversation_id, id);
 
 CREATE INDEX ix_messages_variant_group ON messages (conversation_id, variant_group_id);
 
+CREATE INDEX ix_messages_kind ON messages (conversation_id, kind, id);
+
 CREATE TABLE generation_requests (
 	id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 	conversation_id BIGINT UNSIGNED NOT NULL,
@@ -128,6 +143,7 @@ CREATE TABLE generation_requests (
 	failure_code VARCHAR(3),
 	user_message_id BIGINT UNSIGNED,
 	response_message_id BIGINT UNSIGNED,
+	removed_error_id BIGINT UNSIGNED,
 	lease_until BIGINT UNSIGNED,
 	added_at BIGINT UNSIGNED NOT NULL,
 	updated_at BIGINT UNSIGNED NOT NULL,
