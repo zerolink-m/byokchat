@@ -57,3 +57,7 @@
 | `428` | 422 | `UPLOAD_INVALID_IMAGE` | The upload must contain one valid, supported image. |
 | `429` | 409 | `UPLOAD_NAME_COLLISION` | No file name is available. Retry the upload in a moment. |
 | `430` | 500 | `UPLOAD_STORAGE_FAILED` | The uploaded image could not be saved. |
+| `431` | 409 | `CONTINUATION_NOT_SUPPORTED` | Only assistant text messages can be continued. |
+| `432` | 409 | `CONTINUATION_REQUIRES_MAIN` | Only the main reply variant can be continued. |
+| `433` | 409 | `CONTINUATION_NOT_LATEST` | Only the latest reply can be continued. |
+| `434` | 422 | `CONTINUATION_TOO_LARGE` | The continued reply exceeds the message storage limit. |

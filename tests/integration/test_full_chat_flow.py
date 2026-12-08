@@ -6,11 +6,17 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from byokchat.db.metadata import metadata
 from byokchat.db.session import create_database
+from byokchat.conversations.models import Conversation
+from byokchat.db.base import unix_now
+from byokchat.generation import service as generation_service
+from byokchat.generation.models import GenerationRequest
+from byokchat.generation.prompt_rules import PROMPT_RULES
+from byokchat.messages.models import Message
 from byokchat.main import create_app
 from byokchat.providers import client as provider_client
 from byokchat.providers import routes as provider_routes
@@ -77,7 +83,7 @@ async def setup_chat(api):
     access = (await call(api, "POST", "/auth/refresh", token=refresh))["data"]["access_token"]
     provider = (await call(api, "POST", "/providers", status=201, token=access, data={
         "provider": {"base_url": "https://93.184.216.34/v1", "models": {
-            "test-model": {"context_window": 1050, "max_input_tokens": 900, "max_output_tokens": 100},
+            "test-model": {"context_window": 1600, "max_input_tokens": 1450, "max_output_tokens": 100},
         }},
     }))["data"]["provider"]
     bot = (await call(api, "POST", "/bots", status=201, token=access, data={
@@ -378,3 +384,246 @@ async def test_account_prompt_applies_to_existing_chats_and_can_be_cleared(api, 
     assert cleared["prompt"] is None and cleared["nsfw_mode"] is False
     await send(second_id)
     assert "Account instructions" not in prompts[-1]
+
+
+async def test_account_rules_merge_reset_and_apply_to_existing_dialogues(api, monkeypatch):
+    calls = []
+
+    async def generate(provider, model, messages, options, **kwargs):
+        calls.append(messages[0]["content"])
+        return "The light moved."
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    token, _, conversation, selection = await setup_chat(api)
+    profile = (await call(api, "GET", "/users/me", token=token))["data"]["user"]
+    assert profile["prompt_rules_version"] == 1
+    assert profile["prompt_rules_default"] is True
+    assert profile["prompt_rule_overrides"] == {}
+    assert profile["prompt_rules"] == dict.fromkeys(PROMPT_RULES, True)
+
+    async def patch(data, status=200):
+        return (await call(api, "PATCH", "/users/me", token=token, data=data, status=status))["data"].get("user")
+
+    for data in (
+        {"prompt_rules_default": "false"},
+        {"prompt_rules_default": None},
+        {"prompt_rule_overrides": None},
+        {"prompt_rule_overrides": {"short_replies": 1}},
+        {"prompt_rule_overrides": {"unknown": False}},
+    ):
+        await patch(data, 422)
+    await patch({"prompt_rule_overrides": {"short_replies": False}})
+    profile = await patch({"prompt_rule_overrides": {"scene_continuity": False}, "prompt": "Describe light."})
+    assert profile["prompt_rule_overrides"] == {"short_replies": False, "scene_continuity": False}
+    assert profile["prompt_rules"]["short_replies"] is False
+    assert profile["prompt_rules"]["advance_scene"] is True
+    assert (await call(api, "GET", f"/users/{profile['id']}", token=token))["data"]["user"] == profile
+
+    path = f"/conversations/{conversation}/messages"
+    await call(api, "POST", path, status=201, token=token, data={"message": {**selection, "content": "Look."}})
+    assert PROMPT_RULES["short_replies"] not in calls[-1]
+    assert PROMPT_RULES["scene_continuity"] not in calls[-1]
+    assert PROMPT_RULES["advance_scene"] in calls[-1]
+    assert "above style and character" in calls[-1]
+    assert "Describe light." in calls[-1]
+
+    profile = await patch({"prompt_rule_overrides": {"scene_continuity": None}})
+    assert profile["prompt_rule_overrides"] == {"short_replies": False}
+    assert profile["prompt_rules"]["scene_continuity"] is True
+    profile = await patch({"prompt_rules_default": False, "prompt_rule_overrides": {"short_replies": True}})
+    assert profile["prompt_rule_overrides"] == {"short_replies": True}
+    assert [name for name, enabled in profile["prompt_rules"].items() if enabled] == ["short_replies"]
+    profile = await patch({"prompt_rules_default": True})
+    assert profile["prompt_rule_overrides"] == {}
+    assert all(profile["prompt_rules"].values())
+    assert profile["prompt"] == "Describe light."
+
+
+async def test_continue_selected_variant_replay_and_regenerate(api, monkeypatch):
+    calls = []
+    answers = iter(("An older answer.", "The character waits.", "  An owl calls.", "\n\nIt listens.", "Another answer."))
+
+    async def generate(provider, model, messages, options, **kwargs):
+        calls.append(messages)
+        return next(answers)
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    token, _, conversation, selection = await setup_chat(api)
+    path = f"/conversations/{conversation}/messages"
+    sent = (await call(api, "POST", path, status=201, token=token, key="send", data={
+        "message": {**selection, "content": "What happens next?"},
+    }))["data"]
+    original = sent["assistant_message"]
+    regen_options = {**selection, "max_output_tokens": 40}
+    regenerated = (await call(api, "POST", f"{path}/{original['id']}/regenerate", status=201, token=token,
+                              key="regenerate", data=regen_options))["data"]["assistant_message"]
+    target_path = f"{path}/{regenerated['id']}"
+    await call(api, "POST", f"{path}/{original['id']}/activate", token=token)
+    assert (await call(api, "POST", target_path + "/continue", token=token, data=selection,
+                       status=409))["code"] == "432"
+    await call(api, "POST", target_path + "/activate", token=token)
+    # Activating a reply after the original generation can move its live timestamp.
+    async with api._transport.app.state.session_factory.begin() as session:
+        selected = await session.get(Message, regenerated["id"])
+        selected.updated_at = regenerated["updated_at"] + 1
+    assert (await call(api, "POST", target_path + "/continue", token=token, data=regen_options,
+                       key="regenerate", status=409))["code"] == "250"
+    first = await call(api, "POST", target_path + "/continue", token=token, data=selection, key="continue-1")
+    first_message = first["data"]["message"]
+    assert first_message["content"] == "The character waits. An owl calls."
+    for field in ("id", "position", "variant_group_id", "reply_to_id", "added_at"):
+        assert first_message[field] == regenerated[field]
+    assert calls[-1][-2:] == [
+        {"role": "assistant", "content": "The character waits."},
+        {"role": "user", "content": generation_service.CONTINUATION_TURN},
+    ]
+    assert "What happens next?" in [item["content"] for item in calls[-1]]
+    assert "An older answer." not in [item["content"] for item in calls[-1]]
+    assert "20–35 new words" in calls[-1][0]["content"]
+    assert "Output only the new text" in calls[-1][0]["content"]
+    assert (await call(api, "POST", target_path + "/regenerate", token=token, data=selection,
+                       key="continue-1", status=409))["code"] == "250"
+
+    await call(api, "PATCH", "/users/me", token=token, data={"prompt_rule_overrides": {"short_replies": False}})
+    second = await call(api, "POST", target_path + "/continue", token=token, data=selection, key="continue-2")
+    second_message = second["data"]["message"]
+    assert second_message["content"] == first_message["content"] + "\n\nIt listens."
+    assert calls[-1][-2]["content"] == first_message["content"]
+    assert "20–35" not in calls[-1][0]["content"]
+    replay = await call(api, "POST", target_path + "/continue", token=token, data=selection, key="continue-1")
+    assert replay["metadata"]["idempotency_replay"] is True
+    assert replay["data"] == first["data"]
+    messages = (await call(api, "GET", path, token=token))["data"]["messages"]
+    assert [item["kind"] for item in messages] == ["greeting", "text", "text"]
+    assert messages[-1] == second_message
+    third = await call(api, "POST", target_path + "/regenerate", token=token, data=selection, status=201)
+    assert third["data"]["assistant_message"]["position"] == regenerated["position"]
+    variants = (await call(api, "GET", target_path + "/variants", token=token))["data"]
+    assert any(item["content"] == second_message["content"] for item in variants["alternatives"])
+    assert "Output only the new text" not in calls[-1][0]["content"]
+    assert len(calls) == 5
+
+    old_replay = await call(api, "POST", f"{path}/{original['id']}/regenerate", status=201, token=token,
+                            key="regenerate", data=regen_options)
+    assert old_replay["data"]["assistant_message"] == regenerated
+    await call(api, "DELETE", target_path, token=token)
+    assert (await call(api, "POST", target_path + "/continue", token=token, data=selection,
+                       key="continue-1", status=409))["code"] == "398"
+    async with api._transport.app.state.session_factory() as session:
+        recorded = await session.scalar(select(GenerationRequest).where(
+            GenerationRequest.conversation_id == conversation,
+            GenerationRequest.idempotency_key == b"continue-1",
+        ))
+        assert recorded.response_snapshot is None
+
+
+async def test_continue_failures_recovery_and_shared_slot(api, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def generate(provider, model, messages, options, **kwargs):
+        calls.append(messages)
+        if len(calls) == 2:
+            raise provider_client.ProviderError(code="PROVIDER_TIMEOUT")
+        if len(calls) == 3:
+            entered.set()
+            await release.wait()
+        return "The map lies on the table."
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    token, _, conversation, selection = await setup_chat(api)
+    other_token, _, _, _ = await setup_chat(api)
+    path = f"/conversations/{conversation}/messages"
+    sent = (await call(api, "POST", path, status=201, token=token,
+                       data={"message": {**selection, "content": "Where is the map?"}}))["data"]
+    original = sent["assistant_message"]
+    target = f"{path}/{original['id']}/continue"
+    before = (await call(api, "GET", path, token=token))["data"]
+    greeting, user_message, _ = before["messages"]
+    assert (await call(api, "POST", target, status=401, data=selection))["code"] == "177"
+    assert (await call(api, "POST", target, status=404, token=other_token, data=selection))["code"] == "424"
+    assert (await call(api, "POST", f"{path}/{greeting['id']}/continue", status=403, token=token,
+                       data=selection))["code"] == "390"
+    assert (await call(api, "POST", f"{path}/{user_message['id']}/continue", status=409, token=token,
+                       data=selection))["code"] == "431"
+    for _ in range(2):
+        failed = await call(api, "POST", target, status=502, token=token, data=selection, key="timeout")
+        assert failed["code"] == "403" and failed["data"] == {}
+    assert failed["metadata"]["idempotency_replay"] is True
+
+    factory = api._transport.app.state.session_factory
+    pending = asyncio.create_task(call(api, "POST", target, status=409, token=token, data=selection, key="abandoned"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        blocked = await call(api, "POST", path, status=409, token=token, data={
+            "message": {**selection, "content": "Try again."},
+        })
+        assert blocked["code"] == "384"
+        async with factory.begin() as session:
+            await session.execute(update(GenerationRequest).where(
+                GenerationRequest.conversation_id == conversation,
+                GenerationRequest.idempotency_key == b"abandoned",
+            ).values(lease_until=unix_now() - 1))
+        await generation_service.recover_abandoned(factory)
+    finally:
+        release.set()
+        assert (await pending)["code"] == "397"
+    recovered = await call(api, "POST", target, status=502, token=token, data=selection, key="abandoned")
+    assert recovered["code"] == "419" and recovered["data"] == {}
+    assert recovered["metadata"]["idempotency_replay"] is True
+    assert (await call(api, "GET", path, token=token))["data"] == before
+    assert len(calls) == 3
+    await call(api, "POST", path, status=201, token=token,
+               data={"message": {**selection, "content": "What else?"}})
+    assert (await call(api, "POST", target, status=409, token=token, data=selection))["code"] == "433"
+
+
+async def test_continue_memory_budget_and_size_limit_are_atomic(api, monkeypatch):
+    calls = []
+    answer = "A bird sings."
+
+    async def generate(provider, model, messages, options, **kwargs):
+        calls.append(messages)
+        if messages[0]["content"].startswith("Summarize"):
+            return ""
+        return answer
+
+    monkeypatch.setattr(provider_client, "generate", generate)
+    token, _, conversation, selection = await setup_chat(api)
+    path = f"/conversations/{conversation}"
+    messages_path = path + "/messages"
+    sent = (await call(api, "POST", messages_path, status=201, token=token, data={
+        "message": {**selection, "content": "x" * 190},
+    }))["data"]
+    original = sent["assistant_message"]
+    target = f"{messages_path}/{original['id']}/continue"
+    async with api._transport.app.state.session_factory.begin() as session:
+        saved = await session.get(Conversation, conversation)
+        saved.memory = "Stale memory of the reply"
+        saved.memory_through_id = original["position"]
+    monkeypatch.setattr(generation_service, "MAX_MESSAGE_BYTES", 30)
+    answer = "é" * 9
+    too_large = await call(api, "POST", target, status=422, token=token, data=selection, key="oversize")
+    assert too_large["code"] == "434"
+    assert (await call(api, "GET", path, token=token))["data"]["conversation"]["memory"] == "Stale memory of the reply"
+    assert (await call(api, "GET", f"{messages_path}/{original['id']}", token=token))["data"]["message"] == original
+    answer = "é" * 8
+    continued = (await call(api, "POST", target, token=token, data=selection))["data"]["message"]
+    assert continued["content"] == original["content"] + " " + answer
+    assert (await call(api, "GET", path, token=token))["data"]["conversation"]["memory"] == ""
+    summaries = [messages for messages in calls if messages[0]["content"].startswith("Summarize")]
+    assert summaries
+    assert all("Output only the new text" not in str(messages) and original["content"] not in str(messages)
+               and generation_service.CONTINUATION_TURN not in str(messages) for messages in summaries)
+    assert calls[-1][-2]["content"] == original["content"]
+    assert calls[-1][-1]["content"] == generation_service.CONTINUATION_TURN
+    assert "Stale memory of the reply" not in str(calls[-1])
+
+    await call(api, "PATCH", f"{messages_path}/{original['id']}", token=token, data={
+        "message": {"content": "x" * 125},
+    })
+    calls.clear()
+    too_much_context = await call(api, "POST", target, status=422, token=token, data=selection)
+    assert too_much_context["code"] == "395"
+    assert calls == []

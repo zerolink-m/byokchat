@@ -5,13 +5,14 @@ from cursedapi.filtering import FilterField
 from cursedapi.resources import Relation
 from cursedapi.sqlalchemy import SQLAlchemyBackend
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 
 from byokchat.api.responses import application_errors, bearer_errors, document_crud_errors
 from byokchat.conversations.models import Conversation
 from byokchat.conversations.routes import conversation_owner
 from byokchat.conversations.schemas import ConversationSummary
 from byokchat.db.base import unix_now
+from byokchat.generation.models import GenerationRequest
 from byokchat.messages.models import Message
 from byokchat.messages.schemas import MessageRead, MessageUpdate, MessageVariants
 
@@ -155,6 +156,10 @@ def register(api, conversation_resource):
     @messages.hook("before_delete")
     async def clear_memory_on_delete(ctx, message):
         invalidate_memory(ctx, message)
+        await ctx.session.execute(update(GenerationRequest).where(
+            GenerationRequest.response_message_id == message.id,
+            GenerationRequest.response_snapshot.is_not(None),
+        ).values(response_snapshot=None))
 
     @messages.hook("after_update")
     async def clear_memory_on_edit(ctx, message):

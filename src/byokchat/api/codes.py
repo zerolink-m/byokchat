@@ -46,6 +46,10 @@ APP_CODES = {
     "UPLOAD_INVALID_IMAGE": ("428", 422, "The upload must contain one valid, supported image."),
     "UPLOAD_NAME_COLLISION": ("429", 409, "No file name is available. Retry the upload in a moment."),
     "UPLOAD_STORAGE_FAILED": ("430", 500, "The uploaded image could not be saved."),
+    "CONTINUATION_NOT_SUPPORTED": ("431", 409, "Only assistant text messages can be continued."),
+    "CONTINUATION_REQUIRES_MAIN": ("432", 409, "Only the main reply variant can be continued."),
+    "CONTINUATION_NOT_LATEST": ("433", 409, "Only the latest reply can be continued."),
+    "CONTINUATION_TOO_LARGE": ("434", 422, "The continued reply exceeds the message storage limit."),
 }
 
 APP_CODE_NAMES = {entry[0]: name for name, entry in APP_CODES.items()}

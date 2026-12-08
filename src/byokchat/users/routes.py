@@ -20,8 +20,22 @@ class UserPolicy(Policy):
         return None if ctx.principal.is_admin else User.id == ctx.principal.id
 
 
+class UserBackend(SQLAlchemyBackend):
+    async def update(self, session, obj, values):
+        values = dict(values)
+        if "prompt_rules_default" in values or "prompt_rule_overrides" in values:
+            overrides = {} if "prompt_rules_default" in values else obj.prompt_rule_overrides.copy()
+            for name, enabled in values.get("prompt_rule_overrides", {}).items():
+                if enabled is None:
+                    overrides.pop(name, None)
+                else:
+                    overrides[name] = enabled
+            values["prompt_rule_overrides"] = overrides
+        return await super().update(session, obj, values)
+
+
 def register(api):
-    backend = SQLAlchemyBackend(User)
+    backend = UserBackend(User)
 
     @api.action(
         "GET", "/users/me", summary="Get the current user",

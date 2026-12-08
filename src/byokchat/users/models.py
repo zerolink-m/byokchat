@@ -1,7 +1,8 @@
-from sqlalchemy import Boolean, Enum, String, Text, UniqueConstraint, false
+from sqlalchemy import JSON, Boolean, Enum, String, Text, UniqueConstraint, false, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from byokchat.db.base import ID, Base, TimestampMixin
+from byokchat.generation.prompt_rules import PROMPT_RULES_VERSION, effective_prompt_rules
 
 
 class User(TimestampMixin, Base):
@@ -18,3 +19,15 @@ class User(TimestampMixin, Base):
     )
     nsfw_mode: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     prompt: Mapped[str | None] = mapped_column(Text)
+    prompt_rules_default: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    prompt_rule_overrides: Mapped[dict[str, bool]] = mapped_column(
+        JSON, default=dict, server_default=text("('{}')")
+    )
+
+    @property
+    def prompt_rules(self) -> dict[str, bool]:
+        return effective_prompt_rules(self.prompt_rules_default, self.prompt_rule_overrides)
+
+    @property
+    def prompt_rules_version(self) -> int:
+        return PROMPT_RULES_VERSION

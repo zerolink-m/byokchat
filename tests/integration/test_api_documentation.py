@@ -33,6 +33,7 @@ async def test_custom_responses_are_documented():
         ("post", "/conversations/{parent_id}/messages", "201"): {"user_message", "assistant_message"},
         ("post", "/conversations/{parent_id}/messages/{object_id}/regenerate", "201"):
             {"user_message", "assistant_message"},
+        ("post", "/conversations/{parent_id}/messages/{object_id}/continue", "200"): {"message"},
         ("get", "/conversations/{parent_id}/messages/{object_id}/variants", "200"):
             {"main_message", "alternatives"},
         ("post", "/conversations/{parent_id}/messages/{object_id}/activate", "200"): {"message"},
@@ -50,6 +51,14 @@ async def test_custom_responses_are_documented():
             assert {"250", "384", "397", "398"} <= conflicts
             if path.endswith("/regenerate"):
                 assert {"385", "386", "387", "420"} <= conflicts
+        if path.endswith("/continue"):
+            success = responses["200"]["content"]["application/json"]["schema"]["properties"]["data"]
+            assert {"id", "content", "position"} <= set(success["properties"]["message"]["properties"])
+            conflicts = {variant["code"] for variant in responses["409"]["x-cursedapi-variants"]}
+            assert {"250", "384", "397", "398", "431", "432", "433"} <= conflicts
+            failures = {variant["code"]: variant["schema"]
+                        for variant in responses["502"]["x-cursedapi-variants"]}
+            assert not failures["403"]["properties"]["data"].get("properties")
 
     avatar = schema["paths"]["/bots/{object_id}/avatar"]["get"]["responses"]
     images = avatar["200"]["content"]

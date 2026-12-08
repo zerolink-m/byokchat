@@ -1,10 +1,11 @@
 import asyncio
 import hashlib
 import json
+import re
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from byokchat.api.codes import APP_CODES, APP_CODE_NAMES
 from byokchat.conversations.models import Conversation
@@ -32,7 +33,11 @@ class GenerationBusy(GenerationError):
 
 
 MAX_TEXT_BYTES = 65535
+MAX_MESSAGE_BYTES = 16_777_215
 DEFAULT_IMPORTED_OUTPUT_TOKENS = 4096
+GENERATE = "generation"
+CONTINUE = "continue"
+CONTINUATION_TURN = "Continue that reply in the same language and voice."
 
 
 def fit_text(content: str) -> str:
@@ -46,6 +51,21 @@ def message_data(message: Message) -> dict:
     )}
 
 
+def append_continuation(original: str, addition: str) -> str:
+    stripped = addition.strip()
+    leading = addition[:len(addition) - len(addition.lstrip())]
+    newlines = len(re.findall(r"\r\n|\r|\n", leading))
+    if newlines:
+        trailing = original[len(original.rstrip()):]
+        existing_newlines = len(re.findall(r"\r\n|\r|\n", trailing))
+        separator = "\n" * max(0, newlines - existing_newlines)
+    elif original and not original[-1].isspace() and stripped[:1] not in ".,!?;:…)]}":
+        separator = " "
+    else:
+        separator = ""
+    return original + separator + stripped
+
+
 @dataclass
 class Plan:
     request_id: int
@@ -55,18 +75,21 @@ class Plan:
     options: dict
     budget: TokenBudget
     history: list[dict]
+    required_messages: list[dict[str, str]]
     prompt: str
     nsfw_mode: bool
     memory: str
     memory_through_id: int | None
-    user_message_id: int
-    replace_id: int | None
+    user_message_id: int | None
+    target_id: int | None
+    operation: str
+    save_replay: bool
     allow_private: bool
 
 
 @dataclass
 class Result:
-    data: dict
+    data: dict | None
     failure_code: str | None = None
     replay: bool = False
 
@@ -118,26 +141,61 @@ async def latest_message(session, conversation_id):
     ).order_by(Message.position.desc(), Message.id.desc()).limit(1))
 
 
-async def previous_result(session, row, fingerprint):
-    if row.request_hash != fingerprint:
+async def previous_result(session, row, fingerprint, operation):
+    if row.operation != operation or row.request_hash != fingerprint:
         raise GenerationError("IDEMPOTENCY_CONFLICT", "This key was already used with different parameters.")
     if row.state == "running":
         raise GenerationBusy()
+    if operation == CONTINUE:
+        if row.state == "failed":
+            code = APP_CODE_NAMES.get(row.failure_code, "PROVIDER_REQUEST_FAILED")
+            return Result(None, code, replay=True)
+        if row.response_message_id is None or row.response_snapshot is None:
+            raise GenerationError("GENERATION_RESULT_REMOVED", "The result of this request is no longer available.")
+        return Result({"message": row.response_snapshot}, replay=True)
     user_message = await session.get(Message, row.user_message_id) if row.user_message_id else None
     response = await session.get(Message, row.response_message_id) if row.response_message_id else None
     if user_message is None or response is None:
         raise GenerationError("GENERATION_RESULT_REMOVED", "The result of this request is no longer available.")
     failure_code = APP_CODE_NAMES.get(response.error_code, "PROVIDER_REQUEST_FAILED") if row.state == "failed" else None
     return Result({
-        "user_message": message_data(user_message), "assistant_message": message_data(response)
+        "user_message": message_data(user_message), "assistant_message": row.response_snapshot or message_data(response)
     }, failure_code, replay=True)
 
 
-async def start(session_factory, settings, identity, conversation_id, payload, key, target_id=None):
-    fingerprint = hashlib.sha256(json.dumps(
-        {"target": target_id, "payload": payload.model_dump(mode="json")},
-        sort_keys=True,
-    ).encode()).digest()
+async def generation_target(session, conversation_id, target_id, operation):
+    target = await session.get(Message, target_id)
+    if target is None or target.conversation_id != conversation_id:
+        raise GenerationError("CHAT_MESSAGE_NOT_FOUND", "Message not found.")
+    if operation == CONTINUE:
+        if target.kind == "greeting":
+            raise GenerationError("GREETING_IMMUTABLE", APP_CODES["GREETING_IMMUTABLE"][2])
+        supported, main, latest = (
+            "CONTINUATION_NOT_SUPPORTED", "CONTINUATION_REQUIRES_MAIN", "CONTINUATION_NOT_LATEST"
+        )
+        valid = target.role == "assistant" and target.kind == "text"
+    else:
+        supported, main, latest = "REGENERATION_NOT_SUPPORTED", "REGENERATION_REQUIRES_MAIN", "REPLY_NOT_LATEST"
+        valid = target.role == "assistant" and target.kind != "greeting"
+    if not valid:
+        raise GenerationError(supported, APP_CODES[supported][2])
+    if not target.is_current:
+        raise GenerationError(main, APP_CODES[main][2])
+    last = await latest_message(session, conversation_id)
+    if last is None or last.id != target.id:
+        raise GenerationError(latest, APP_CODES[latest][2])
+    return target
+
+
+async def start(
+    session_factory, settings, identity, conversation_id, payload, key, target_id=None, *,
+    operation=GENERATE, save_replay=False,
+):
+    request_data = {"target": target_id, "payload": payload.model_dump(mode="json")}
+    if operation == CONTINUE:
+        request_data["operation"] = operation
+    # Keep the original fingerprint for existing send and regenerate requests.
+    fingerprint = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).digest()
     async with session_factory.begin() as session:
         conversation = await locked_conversation(session, conversation_id)
         is_admin = identity.role == "admin"
@@ -148,7 +206,7 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
             GenerationRequest.idempotency_key == key,
         ))
         if previous:
-            return await previous_result(session, previous, fingerprint)
+            return await previous_result(session, previous, fingerprint, operation)
         await ensure_idle(session, conversation_id)
 
         provider = await session.get(Provider, payload.provider_id)
@@ -165,56 +223,56 @@ async def start(session_factory, settings, identity, conversation_id, payload, k
         except ContextError as error:
             raise GenerationError("TOKENIZER_UNSUPPORTED", str(error)) from None
 
-        replace_id = None
         memory = conversation.memory
         memory_through_id = conversation.memory_through_id
+        user_message = None
         if target_id is None:
             user_message = Message(
                 conversation_id=conversation_id, role="user", kind="text", content=payload.content
             )
             session.add(user_message)
             await session.flush()
+            last = user_message
         else:
-            target = await session.get(Message, target_id)
-            if target is None or target.conversation_id != conversation_id:
-                raise GenerationError("CHAT_MESSAGE_NOT_FOUND", "Message not found.")
-            if target.role != "assistant" or target.kind == "greeting":
-                raise GenerationError("REGENERATION_NOT_SUPPORTED", "This message type cannot be regenerated.")
-            if not target.is_current:
-                raise GenerationError("REGENERATION_REQUIRES_MAIN", "Only the main reply variant can be regenerated.")
-            latest = await latest_message(session, conversation_id)
-            if latest is None or latest.id != target.id:
-                raise GenerationError("REPLY_NOT_LATEST", "Only the latest reply can be regenerated.")
-            user_message = await session.get(Message, target.reply_to_id) if target.reply_to_id else None
-            if user_message is None or user_message.conversation_id != conversation_id:
-                raise GenerationError("SOURCE_MESSAGE_DELETED", "The original user message was deleted.")
-            replace_id = target.id
-            if memory_through_id is not None and user_message.position <= memory_through_id:
-                memory, memory_through_id = "", None
+            target = await generation_target(session, conversation_id, target_id, operation)
+            if operation == CONTINUE:
+                last = target
+            else:
+                user_message = await session.get(Message, target.reply_to_id) if target.reply_to_id else None
+                if user_message is None or user_message.conversation_id != conversation_id:
+                    raise GenerationError("SOURCE_MESSAGE_DELETED", "The original user message was deleted.")
+                last = user_message
+        if memory_through_id is not None and last.position <= memory_through_id:
+            memory, memory_through_id = "", None
 
-        last_message = {"role": "user", "content": user_message.content}
-        history = await load_history(session, conversation_id, user_message.position, memory_through_id, budget)
-        account_mode, account_prompt = await account_generation_preferences(session, conversation.user_id)
+        required_messages = [{"role": last.role, "content": last.content}]
+        if operation == CONTINUE:
+            required_messages.append({"role": "user", "content": CONTINUATION_TURN})
+        history = await load_history(session, conversation_id, last.position, memory_through_id, budget)
+        account_mode, account_prompt, rules = await account_generation_preferences(session, conversation.user_id)
         nsfw_mode = conversation.nsfw_mode and account_mode
-        prompt = chat_system_prompt(conversation.system_prompt, nsfw_mode, account_prompt)
+        prompt = chat_system_prompt(conversation.system_prompt, nsfw_mode, account_prompt, rules,
+                                    continuing=operation == CONTINUE)
         try:
             await asyncio.to_thread(
-                build_context, prompt, "", [], last_message, budget
+                build_context, prompt, "", [], required_messages, budget
             )
         except ContextError as error:
             raise GenerationError("INPUT_CONTEXT_TOO_LARGE", str(error)) from None
         now = unix_now()
         request = GenerationRequest(
             conversation_id=conversation_id, idempotency_key=key, request_hash=fingerprint,
-            state="running", user_message_id=user_message.id, lease_until=now + settings.generation_lease_seconds,
+            state="running", operation=operation, user_message_id=user_message.id if user_message else None,
+            lease_until=now + settings.generation_lease_seconds,
         )
         session.add(request)
         await session.flush()
         return Plan(
-            request.id, conversation_id, provider, payload.model, options, budget,
-            [*history, {"id": user_message.id, **last_message}], prompt, nsfw_mode,
-            memory, memory_through_id, user_message.id,
-            replace_id, is_admin,
+            request_id=request.id, conversation_id=conversation_id, provider=provider, model=payload.model,
+            options=options, budget=budget, history=history, required_messages=required_messages, prompt=prompt,
+            nsfw_mode=nsfw_mode, memory=memory, memory_through_id=memory_through_id,
+            user_message_id=request.user_message_id, target_id=target_id, operation=operation,
+            save_replay=save_replay, allow_private=is_admin,
         )
 
 
@@ -255,8 +313,8 @@ def prepare_prompt(plan):
     memory = plan.memory
     while True:
         try:
-            messages, split = build_context(plan.prompt, memory, history[:-1], history[-1], plan.budget)
-            return memory, messages, split, history
+            messages, split = build_context(plan.prompt, memory, history, plan.required_messages, plan.budget)
+            return messages, split, history
         except ContextError:
             if not memory:
                 raise
@@ -264,7 +322,7 @@ def prepare_prompt(plan):
 
 
 async def generate(plan, settings):
-    memory, messages, split, history = await asyncio.to_thread(prepare_prompt, plan)
+    messages, split, history = await asyncio.to_thread(prepare_prompt, plan)
     new_memory = None
     memory_cap = min(settings.memory_max_tokens, plan.options["max_output_tokens"])
     if split > 0:
@@ -287,9 +345,9 @@ async def generate(plan, settings):
                     try:
                         new_messages, _ = await asyncio.to_thread(
                             build_context, plan.prompt, summary,
-                            [msg for item, msg in zip(plan.history[:-1], history[:-1])
+                            [msg for item, msg in zip(plan.history, history)
                              if item["id"] > through_id],
-                            history[-1], plan.budget,
+                            plan.required_messages, plan.budget,
                         )
                     except ContextError:
                         pass
@@ -305,6 +363,46 @@ async def generate(plan, settings):
     return answer, new_memory
 
 
+async def store_generation_settings(session, conversation, plan, memory):
+    conversation.model = plan.model
+    current_provider = await session.get(Provider, plan.provider.id, with_for_update=True)
+    conversation.provider_id = current_provider.id if current_provider else None
+    if memory:
+        conversation.memory, conversation.memory_through_id = memory
+    elif plan.memory_through_id is None and conversation.memory_through_id is not None:
+        conversation.memory, conversation.memory_through_id = "", None
+
+
+async def finish_continuation(session, row, conversation, plan, content, memory, failure_code):
+    target = await session.get(Message, plan.target_id)
+    if target is None:
+        raise GenerationError("GENERATION_INACTIVE", "The generation is no longer active.")
+    if failure_code is None:
+        combined = append_continuation(target.content, content)
+        if len(combined.encode("utf-8")) > MAX_MESSAGE_BYTES:
+            failure_code = "CONTINUATION_TOO_LARGE"
+    row.lease_until = None
+    if failure_code:
+        row.state = "failed"
+        row.failure_code = APP_CODES[failure_code][0]
+        return Result(None, failure_code)
+
+    # Older send/regenerate requests may still read their result directly from this reply.
+    await session.execute(update(GenerationRequest).where(
+        GenerationRequest.response_message_id == target.id,
+        GenerationRequest.response_snapshot.is_(None),
+        GenerationRequest.state == "succeeded",
+    ).values(response_snapshot=message_data(target)))
+    target.content = combined
+    target.updated_at = conversation.updated_at = unix_now()
+    await store_generation_settings(session, conversation, plan, memory)
+    await session.flush()
+    row.state = "succeeded"
+    row.response_message_id = target.id
+    row.response_snapshot = message_data(target)
+    return Result({"message": row.response_snapshot})
+
+
 async def finish(session_factory, plan, content, memory=None, *, failure_code=None):
     failed = failure_code is not None
     async with session_factory.begin() as session:
@@ -312,8 +410,10 @@ async def finish(session_factory, plan, content, memory=None, *, failure_code=No
         row = await session.get(GenerationRequest, plan.request_id, with_for_update=True)
         if conversation is None or row is None or row.state != "running":
             raise GenerationError("GENERATION_INACTIVE", "The generation is no longer active.")
+        if plan.operation == CONTINUE:
+            return await finish_continuation(session, row, conversation, plan, content, memory, failure_code)
         user_message = await session.get(Message, plan.user_message_id)
-        replaced = await session.get(Message, plan.replace_id) if plan.replace_id else None
+        replaced = await session.get(Message, plan.target_id) if plan.target_id else None
         if replaced:
             if not failed or replaced.kind == "generation_error":
                 replaced.is_current = False
@@ -334,24 +434,24 @@ async def finish(session_factory, plan, content, memory=None, *, failure_code=No
         row.lease_until = None
         conversation.updated_at = unix_now()
         if not failed:
-            conversation.model = plan.model
-            current_provider = await session.get(Provider, plan.provider.id, with_for_update=True)
-            conversation.provider_id = current_provider.id if current_provider else None
-            if memory:
-                conversation.memory, conversation.memory_through_id = memory
-            elif plan.memory_through_id is None and conversation.memory_through_id is not None:
-                conversation.memory, conversation.memory_through_id = "", None
+            await store_generation_settings(session, conversation, plan, memory)
         await session.flush()
-        return Result({
-            "user_message": message_data(user_message), "assistant_message": message_data(response)
-        }, failure_code)
+        snapshot = message_data(response)
+        if plan.save_replay and not failed:
+            row.response_snapshot = snapshot
+        return Result({"user_message": message_data(user_message), "assistant_message": snapshot}, failure_code)
 
 
-async def run(session_factory, settings, identity, conversation_id, payload, idempotency_key, target_id=None):
+async def run(
+    session_factory, settings, identity, conversation_id, payload, idempotency_key, target_id=None, *, operation=GENERATE,
+):
     key = idempotency_key.encode("utf-8") if idempotency_key else uuid.uuid4().hex.encode()
     if not 1 <= len(key) <= 128:
         raise GenerationError("IDEMPOTENCY_KEY_INVALID", "Idempotency-Key must be at most 128 bytes.")
-    plan = await start(session_factory, settings, identity, conversation_id, payload, key, target_id)
+    plan = await start(
+        session_factory, settings, identity, conversation_id, payload, key, target_id,
+        operation=operation, save_replay=bool(idempotency_key),
+    )
     if isinstance(plan, Result):
         return plan
     try:
@@ -386,7 +486,9 @@ async def recover_abandoned(session_factory):
             row = await session.get(GenerationRequest, request_id, with_for_update=True)
             if conversation is None or row is None or row.state != "running" or row.lease_until >= unix_now():
                 continue
-            if row.user_message_id is not None:
+            if row.operation == CONTINUE:
+                row.failure_code = APP_CODES["GENERATION_INTERRUPTED"][0]
+            elif row.user_message_id is not None:
                 latest = await latest_message(session, conversation_id)
                 message = Message(
                     conversation_id=conversation_id, reply_to_id=row.user_message_id,
@@ -403,4 +505,5 @@ async def recover_abandoned(session_factory):
                 row.response_message_id = message.id
             row.state = "failed"
             row.lease_until = None
-            conversation.updated_at = unix_now()
+            if row.operation != CONTINUE:
+                conversation.updated_at = unix_now()

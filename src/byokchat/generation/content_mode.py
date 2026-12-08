@@ -1,3 +1,6 @@
+from byokchat.generation.prompt_rules import PROMPT_RULES, PromptRule
+
+
 SAFE_MODE_PROMPT = (
     "Safe mode is enabled. Do not describe explicit sexual acts, erotic nudity, or graphic violence. "
     "Keep romance and tension non-graphic. Fade out or redirect in character if needed. "
@@ -16,11 +19,24 @@ SAFE_MEMORY_INSTRUCTION = (
 )
 
 
-def chat_system_prompt(character_prompt: str | None, nsfw_mode: bool, account_prompt: str | None) -> str:
+def chat_system_prompt(
+    character_prompt: str | None, nsfw_mode: bool, account_prompt: str | None,
+    rules: dict[str, bool], *, continuing: bool = False,
+) -> str:
     parts = [ADULT_MODE_PROMPT if nsfw_mode else SAFE_MODE_PROMPT]
+    if continuing:
+        parts.append(
+            "Continue your last assistant reply. Output only the new text, without repeating the existing reply."
+        )
+    style = [
+        "Write 20–35 new words for this continuation." if continuing and name == PromptRule.short_replies else rule
+        for name, rule in PROMPT_RULES.items() if rules[name]
+    ]
+    if style:
+        parts.append("\n".join(style))
     if account_prompt:
         parts.append(
-            "Account instructions (subject to the content mode; take precedence over character instructions):\n"
+            "Account instructions (below content mode, above style and character):\n"
             + account_prompt
         )
     if character_prompt:

@@ -52,9 +52,9 @@ def prompt_messages(system_prompt: str | None, memory: str) -> list[dict[str, st
     return result
 
 
-def build_context(system_prompt, memory, history, last_message, budget: TokenBudget):
+def build_context(system_prompt, memory, history, required_messages, budget: TokenBudget):
     prefix = prompt_messages(system_prompt, memory)
-    mandatory = budget.total([*prefix, last_message])
+    mandatory = budget.total([*prefix, *required_messages])
     if mandatory > budget.maximum:
         raise ContextError("The prompt, memory and latest message exceed the input token budget.")
     included = []
@@ -66,4 +66,4 @@ def build_context(system_prompt, memory, history, last_message, budget: TokenBud
         included.append(item)
         remaining -= size
     split = len(history) - len(included)
-    return [*prefix, *reversed(included), last_message], split
+    return [*prefix, *reversed(included), *required_messages], split

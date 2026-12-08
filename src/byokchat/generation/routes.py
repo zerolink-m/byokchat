@@ -1,11 +1,11 @@
 from cursedapi import CursedError
 from cursedapi.auth import Policy
 from cursedapi.fastapi import ResponseSpec
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from byokchat.api.responses import application_errors, bearer_errors
 from byokchat.generation.schemas import GenerationOptions, SendMessage
-from byokchat.generation.service import GenerationError, run
+from byokchat.generation.service import CONTINUE, GenerationError, run
 from byokchat.messages.schemas import MessageRead
 from byokchat.providers.client import PROVIDER_CONNECTION_CODES
 
@@ -22,6 +22,10 @@ class SendBody(BaseModel):
 class GenerationData(BaseModel):
     user_message: MessageRead
     assistant_message: MessageRead
+
+
+class IdempotencyHeader(BaseModel):
+    key: str | None = Field(default=None, alias="Idempotency-Key", description="A retry key of up to 128 bytes.")
 
 
 def path_id(ctx, name):
@@ -53,7 +57,7 @@ def register(api):
             )
         return ctx.respond("generated", data=result.data, metadata=metadata)
 
-    generation_errors = {
+    common_errors = {
         **bearer_errors(),
         "invalid_id": ResponseSpec("OBJECT_NOT_FOUND", "Invalid conversation or message identifier."),
         "idempotency_conflict": ResponseSpec("IDEMPOTENCY_CONFLICT", "The key conflicts with a previous request."),
@@ -64,11 +68,10 @@ def register(api):
             "INPUT_CONTEXT_TOO_LARGE", "TOKENIZER_UNSUPPORTED", "IDEMPOTENCY_KEY_INVALID",
             "CHAT_CONVERSATION_NOT_FOUND", "CHAT_PROVIDER_NOT_FOUND",
         ),
-        **application_errors(
-            *PROVIDER_CONNECTION_CODES, "PROVIDER_EMPTY_RESPONSE", "PROVIDER_OUTPUT_LIMIT_UNSUPPORTED",
-            "GENERATION_INTERRUPTED", schema=GenerationData,
-        ),
     }
+    provider_errors = (*PROVIDER_CONNECTION_CODES, "PROVIDER_EMPTY_RESPONSE", "PROVIDER_OUTPUT_LIMIT_UNSUPPORTED",
+                       "GENERATION_INTERRUPTED")
+    generation_errors = {**common_errors, **application_errors(*provider_errors, schema=GenerationData)}
     retry_description = (
         "Reuse the same Idempotency-Key header and body to retrieve an existing result. "
         "On a replay the response includes metadata.idempotency_replay. "
@@ -102,3 +105,33 @@ def register(api):
     )
     async def regenerate(ctx, payload):
         return await generate(ctx, payload, path_id(ctx, "object_id"))
+
+    @api.action(
+        "POST", "/conversations/{parent_id}/messages/{object_id}/continue",
+        policy=Authenticated(), input_schema=GenerationOptions, header_schema=IdempotencyHeader,
+        summary="Continue the main variant of the latest reply",
+        description=(
+            "Append new text to the latest active assistant text message in place. "
+            "Provider errors leave the reply unchanged. Reuse an Idempotency-Key with the same body "
+            "to replay the result for that specific continuation."
+        ),
+        responses={
+            "continued": ResponseSpec("EDITED", "The full continued reply.", MessageRead, response_key="message"),
+            **common_errors,
+            **application_errors(
+                *provider_errors, "GREETING_IMMUTABLE", "CHAT_MESSAGE_NOT_FOUND",
+                "CONTINUATION_NOT_SUPPORTED", "CONTINUATION_REQUIRES_MAIN",
+                "CONTINUATION_NOT_LATEST", "CONTINUATION_TOO_LARGE",
+            ),
+        },
+    )
+    async def continue_reply(ctx, payload):
+        state = ctx.request.app.state
+        result = await run(
+            state.session_factory, state.settings, ctx.principal, path_id(ctx, "parent_id"),
+            payload, ctx.headers.key, path_id(ctx, "object_id"), operation=CONTINUE,
+        )
+        metadata = {"idempotency_replay": True} if result.replay else {}
+        if result.failure_code:
+            return ctx.respond(result.failure_code, metadata=metadata)
+        return ctx.respond("continued", data=result.data["message"], metadata=metadata)
