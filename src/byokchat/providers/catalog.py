@@ -3,6 +3,7 @@ from collections.abc import Mapping
 
 
 MAX_TOKEN_LIMIT = 10_000_000
+BUILTIN_FALLBACK_LIMITS = {"context_window": 8192, "max_input_tokens": 6144, "max_output_tokens": 1024}
 
 
 def _limit(value):
@@ -56,7 +57,7 @@ def extract_metadata(model: Mapping) -> dict:
         metadata["pricing"] = pricing
     defaults = {
         name: value for name, value in _mapping(model.get("default_parameters")).items()
-        if name in {"temperature", "top_p", "top_k", "frequency_penalty", "presence_penalty", "repetition_penalty"}
+        if name in {"temperature", "top_p", "max_output_tokens", "top_k", "frequency_penalty", "presence_penalty", "repetition_penalty"}
         and (type(value) is int and abs(value) <= MAX_TOKEN_LIMIT
              or type(value) is float and math.isfinite(value))
     }
@@ -65,19 +66,22 @@ def extract_metadata(model: Mapping) -> dict:
     return metadata
 
 
-def effective_settings(settings: dict, response_type: str | None = None) -> dict:
-    """Resolve imported limits without persisting them as user overrides."""
-    catalog = settings.get("catalog") or {}
-    if not catalog:
-        return settings
+def _resolve(
+    settings: dict, response_type: str | None = None, fallback_limits: Mapping | None = None,
+) -> dict:
+    """Resolve catalog limits and safe service fallbacks without persisting overrides."""
+    catalog = _mapping(settings.get("catalog"))
+    fallbacks = _mapping(fallback_limits)
     effective = dict(settings)
-    context = settings.get("context_window") or catalog.get("context_window")
+    known_window = settings.get("context_window") or catalog.get("context_window")
+    context = known_window or fallbacks.get("context_window")
     if context is not None:
         effective["context_window"] = context
         effective["max_input_tokens"] = min(
-            settings.get("max_input_tokens") or catalog.get("max_input_tokens") or context, context
+            settings.get("max_input_tokens") or catalog.get("max_input_tokens")
+            or known_window or fallbacks.get("max_input_tokens") or context, context
         )
-    output = settings.get("max_output_tokens") or catalog.get("max_output_tokens")
+    output = settings.get("max_output_tokens") or catalog.get("max_output_tokens") or fallbacks.get("max_output_tokens")
     if output is not None:
         if settings.get("max_output_tokens") is None and context is not None:
             output = min(output, context - 1)
@@ -90,8 +94,19 @@ def effective_settings(settings: dict, response_type: str | None = None) -> dict
     return effective
 
 
+def effective_settings(settings: dict, response_type: str | None = None, fallback_limits=None) -> dict:
+    limits = {**BUILTIN_FALLBACK_LIMITS, **_mapping(fallback_limits)}
+    resolved = _resolve(settings, response_type, limits)
+    context = resolved["context_window"]
+    if context < 2:
+        resolved["max_output_tokens"] = 0
+    else:
+        resolved["max_output_tokens"] = min(resolved["max_output_tokens"], context - 1)
+    return resolved
+
+
 def effective_catalog(models: dict, response_type: str | None = None) -> dict:
     return {
-        name: {"type": "manual", "available": True, **effective_settings(settings, response_type)}
+        name: {"type": "manual", "available": True, **_resolve(settings, response_type)}
         for name, settings in models.items()
     }

@@ -3,9 +3,11 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from byokchat.analysis.state import provider_changing
 from byokchat.db.base import unix_now
 from byokchat.providers.client import ProviderError, discover_models
 from byokchat.providers.models import Provider
+from byokchat.providers.schemas import ModelSettings, SamplingPatch
 from byokchat.users.models import User
 
 
@@ -44,6 +46,37 @@ def apply_model_settings(current: dict, submitted: dict) -> dict:
     if len(entries) > 5000:
         raise ValueError("A provider can have at most 5000 models.")
     return entries
+
+
+def update_overrides(limits, defaults, changes):
+    limits = dict(limits)
+    defaults = {k: v for k, v in (defaults or {}).items() if v is not None}
+    for key, value in changes.items():
+        target = defaults if key in SamplingPatch.model_fields else limits
+        if key == "default_output_tokens":
+            key = "max_output_tokens"
+        if value is None:
+            target.pop(key, None)
+        else:
+            target[key] = value
+    return limits, defaults
+
+
+def patch_one_model(current: dict, model_id: str, changes: dict) -> dict:
+    model, defaults = update_overrides(current[model_id], current[model_id].get("generation_defaults"), changes)
+    if defaults:
+        model["generation_defaults"] = defaults
+    else:
+        model.pop("generation_defaults", None)
+    ModelSettings.model_validate({k: v for k, v in model.items() if k != "catalog"})
+    catalog = model.get("catalog", {})
+    context = model.get("context_window") or catalog.get("context_window")
+    ceiling = model.get("max_output_tokens") or catalog.get("max_output_tokens")
+    if context and ((model.get("max_output_tokens") or 0) >= context or (model.get("max_input_tokens") or 0) > context):
+        raise ValueError("Model limits exceed the context window.")
+    if ceiling and defaults.get("max_output_tokens", 0) > ceiling:
+        raise ValueError("The default output exceeds the model limit.")
+    return {**current, model_id: model}
 
 
 @dataclass(frozen=True)
@@ -103,5 +136,7 @@ async def refresh_catalogs(
                         or provider.models_synced_at != target.models_synced_at
                     ):
                         continue
-                    provider.models = merge_catalog(provider.models, discovered)
+                    models = merge_catalog(provider.models, discovered)
+                    await provider_changing(session, provider, {"models": models})
+                    provider.models = models
                     provider.models_synced_at = unix_now()

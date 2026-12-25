@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 
 from byokchat.api.responses import bearer_errors, document_crud_errors
 from byokchat.auth.passwords import hash_password
+from byokchat.statistics.service import deleting_account
 from byokchat.users.models import User
 from byokchat.users.schemas import UserCreate, UserPatch, UserRead, UserSettingsUpdate
 
@@ -93,6 +94,10 @@ def register(api):
     )
     email_errors = ("ACCOUNT_EMAIL_TAKEN",)
     document_crud_errors(api, users, create=email_errors, update=email_errors)
+
+    @users.hook("before_delete")
+    async def record_deletion(ctx, user):
+        await deleting_account(ctx.session, user.id)
 
     @users.hook("before_create")
     async def store_password(ctx, values):

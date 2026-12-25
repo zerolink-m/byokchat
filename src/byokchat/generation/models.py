@@ -11,6 +11,7 @@ class GenerationRequest(TimestampMixin, Base):
         UniqueConstraint("conversation_id", "idempotency_key", name="uq_generation_request"),
         UniqueConstraint("conversation_id", "active_slot", name="uq_generation_active"),
         Index("ix_generation_lease", "state", "lease_until"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)

@@ -9,6 +9,7 @@ from byokchat.api.codes import register_application_codes
 from byokchat.db.base import Base
 from byokchat.providers import routes, service
 from byokchat.providers.models import Provider
+from byokchat.service_settings import ServiceSettings
 from byokchat.users.models import User
 
 
@@ -18,7 +19,7 @@ async def test_provider_crud_is_owner_scoped_and_manual_models_survive_refresh(m
     try:
         async with engine.begin() as conn:
             await conn.run_sync(
-                lambda db: Base.metadata.create_all(db, tables=[User.__table__, Provider.__table__]),
+                lambda db: Base.metadata.create_all(db, tables=[User.__table__, Provider.__table__, ServiceSettings.__table__]),
             )
         async with sessions.begin() as db:
             db.add_all([
@@ -116,7 +117,7 @@ async def test_scheduled_discovery_uses_owner_role_and_skips_fresh_catalog(monke
     try:
         async with engine.begin() as conn:
             await conn.run_sync(
-                lambda db: Base.metadata.create_all(db, tables=[User.__table__, Provider.__table__]),
+                lambda db: Base.metadata.create_all(db, tables=[User.__table__, Provider.__table__, ServiceSettings.__table__]),
             )
         async with sessions.begin() as db:
             db.add(User(id=1, email="owner@example.com", password="test", role="admin"))

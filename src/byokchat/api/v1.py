@@ -1,6 +1,9 @@
 from cursedapi.fastapi import CursedAPI
 from fastapi.responses import JSONResponse
 
+from byokchat.analysis import routes as analysis
+from byokchat.generation import settings as generation_settings
+from byokchat.statistics import routes as statistics
 from byokchat.api import system
 from byokchat.api.codes import register_application_codes
 from byokchat.auth import routes as auth
@@ -60,6 +63,9 @@ def create_api(settings, session_factory):
     prompt_templates.register(api)
     bots.register(api)
     parent = conversations.register(api)
+    generation_settings.register(api)
+    statistics.register(api)
+    analysis.register(api, parent)
     messages.register(api, parent)
     generation.register(api)
     files.register(api)

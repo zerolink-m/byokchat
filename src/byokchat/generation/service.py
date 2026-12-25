@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import select, update
 
+from byokchat.analysis.state import invalidate_analysis
 from byokchat.api.codes import APP_CODES, APP_CODE_NAMES
 from byokchat.conversations.models import Conversation
 from byokchat.db.base import unix_now
@@ -17,8 +18,11 @@ from byokchat.generation.models import GenerationRequest
 from byokchat.messages.models import Message
 from byokchat.providers import client
 from byokchat.providers.catalog import effective_settings
+from byokchat.generation.settings import BUILTIN_GENERATION_DEFAULTS
 from byokchat.providers.models import Provider
+from byokchat.service_settings import ServiceSettings
 from byokchat.users.preferences import account_generation_preferences
+from byokchat.statistics.service import chat_event, generation_result, interrupted as record_interrupted
 
 
 class GenerationError(Exception):
@@ -107,22 +111,34 @@ async def ensure_idle(session, conversation_id):
         raise GenerationBusy()
 
 
-def budgets_and_options(provider, model, incoming, defaults):
+def budgets_and_options(provider, model, incoming, defaults, *, global_defaults=None, fallback_limits=None):
     stored = provider.models.get(model)
     if stored is None or stored.get("available", True) is False:
         raise GenerationError("MODEL_UNAVAILABLE", "The selected model is not available.")
-    configuration = effective_settings(stored, provider.response_type)
+    configuration = effective_settings(stored, provider.response_type, fallback_limits)
     context = configuration.get("context_window")
     max_input = configuration.get("max_input_tokens")
     max_output = configuration.get("max_output_tokens")
     if not all(isinstance(value, int) and value > 0 for value in (context, max_input, max_output)):
         raise GenerationError("MODEL_LIMITS_MISSING", "Configure the model token limits before generating.")
-    options = {name: value for name, value in (defaults or {}).items() if value is not None}
-    options.update(incoming)
-    default_output = max_output
+    catalog = (stored.get("catalog") or {}).get("default_parameters", {})
+    options = dict(BUILTIN_GENERATION_DEFAULTS)
+    for name in ("temperature", "top_p", "max_output_tokens"):
+        value = catalog.get(name)
+        if type(value) not in (int, float):
+            continue
+        if (name == "temperature" and 0 <= value <= 2 or name == "top_p" and 0 < value <= 1
+                or name == "max_output_tokens" and type(value) is int and 0 < value <= 10_000_000):
+            options[name] = value
+    for layer in (global_defaults, stored.get("generation_defaults")):
+        options.update({k: v for k, v in (layer or {}).items() if v is not None})
+    automatic = max_output
     if stored.get("catalog") and stored.get("max_output_tokens") is None:
-        default_output = min(max_output, DEFAULT_IMPORTED_OUTPUT_TOKENS)
-    output = options.get("max_output_tokens", default_output)
+        automatic = min(max_output, DEFAULT_IMPORTED_OUTPUT_TOKENS)
+    options["max_output_tokens"] = min(max_output, options.get("max_output_tokens", automatic))
+    for layer in (defaults, incoming):
+        options.update({k: v for k, v in (layer or {}).items() if v is not None})
+    output = options["max_output_tokens"]
     if output > max_output or output >= context:
         raise GenerationError("OUTPUT_LIMIT_EXCEEDED", "The output limit exceeds the configured model budget.")
     options["max_output_tokens"] = output
@@ -239,10 +255,14 @@ async def start(
         incoming = payload.model_dump(
             include={"temperature", "top_p", "max_output_tokens"}, exclude_none=True
         )
+        service_settings = await session.get(ServiceSettings, 1)
+        global_defaults = service_settings.generation_defaults if service_settings else {}
+        fallback_limits = service_settings.fallback_limits if service_settings else {}
         try:
             budget, options = await asyncio.to_thread(
                 budgets_and_options, provider, payload.model, incoming,
                 conversation.generation_settings_snapshot,
+                global_defaults=global_defaults, fallback_limits=fallback_limits,
             )
         except ContextError as error:
             raise GenerationError("TOKENIZER_UNSUPPORTED", str(error)) from None
@@ -255,6 +275,7 @@ async def start(
                 conversation_id=conversation_id, role="user", kind="text", content=payload.content
             )
             session.add(user_message)
+            await invalidate_analysis(session, conversation)
             await session.flush()
             last = user_message
         else:
@@ -294,6 +315,9 @@ async def start(
         )
         session.add(request)
         await session.flush()
+        if target_id is None:
+            chat_event(session, conversation, "message_sent", message_id=user_message.id,
+                       key=request.id, role="user", operation="send")
         return Plan(
             request_id=request.id, conversation_id=conversation_id, provider=provider, model=payload.model,
             options=options, budget=budget, history=history, required_messages=required_messages, prompt=prompt,
@@ -412,6 +436,7 @@ async def finish_continuation(session, row, conversation, plan, content, memory,
     if failure_code:
         row.state = "failed"
         row.failure_code = APP_CODES[failure_code][0]
+        generation_result(session, conversation, row, "continue", error_code=failure_code, message_id=target.id)
         return Result(None, failure_code)
 
     # Older send/regenerate requests may still read their result directly from this reply.
@@ -421,12 +446,14 @@ async def finish_continuation(session, row, conversation, plan, content, memory,
         GenerationRequest.state == "succeeded",
     ).values(response_snapshot=message_data(target)))
     target.content = combined
+    await invalidate_analysis(session, conversation)
     target.updated_at = conversation.updated_at = unix_now()
     await store_generation_settings(session, conversation, plan, memory)
     await session.flush()
     row.state = "succeeded"
     row.response_message_id = target.id
     row.response_snapshot = message_data(target)
+    generation_result(session, conversation, row, "continue")
     return Result({"message": row.response_snapshot})
 
 
@@ -460,6 +487,7 @@ async def finish(session_factory, plan, content, memory=None, *, failure_code=No
             raise GenerationError("GENERATION_INACTIVE", "The generation is no longer active.")
         if plan.operation == CONTINUE:
             return await finish_continuation(session, row, conversation, plan, content, memory, failure_code)
+        operation = "regenerate" if plan.target_id is not None else "send"
         user_message = await session.get(Message, plan.user_message_id)
         replaced = await session.get(Message, plan.target_id) if plan.target_id else None
         if replaced is not None and replaced.kind == "generation_error":
@@ -468,6 +496,8 @@ async def finish(session_factory, plan, content, memory=None, *, failure_code=No
         conversation.updated_at = unix_now()
         if failure_code is not None:
             error = await save_generation_error(session, row, content, failure_code, is_current=replaced is None)
+            generation_result(session, conversation, row, operation, error_code=failure_code,
+                              message_id=error.id)
             return Result({
                 "user_message": message_data(user_message), "assistant_message": message_data(error),
             }, failure_code)
@@ -484,6 +514,7 @@ async def finish(session_factory, plan, content, memory=None, *, failure_code=No
             role="assistant", kind="text", content=content,
         )
         session.add(response)
+        await invalidate_analysis(session, conversation)
         await session.flush()
         if response.variant_group_id is None:
             response.variant_group_id = response.id
@@ -492,6 +523,7 @@ async def finish(session_factory, plan, content, memory=None, *, failure_code=No
         await store_generation_settings(session, conversation, plan, memory)
         await session.flush()
         snapshot = message_data(response)
+        generation_result(session, conversation, row, operation, message_id=response.id)
         if plan.save_replay:
             row.response_snapshot = snapshot
         return Result(
@@ -554,5 +586,6 @@ async def recover_abandoned(session_factory):
                 )
             row.state = "failed"
             row.lease_until = None
+            await record_interrupted(session, conversation, row, "GENERATION_INTERRUPTED")
             if row.operation != CONTINUE:
                 conversation.updated_at = unix_now()

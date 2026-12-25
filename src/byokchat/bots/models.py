@@ -9,6 +9,7 @@ class Bot(TimestampMixin, Base):
     __table_args__ = (
         Index("ix_bots_user", "user_id", "id"),
         Index("ix_bots_visibility", "visibility", "id"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)

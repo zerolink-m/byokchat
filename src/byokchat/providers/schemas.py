@@ -8,24 +8,34 @@ from byokchat.providers.catalog import MAX_TOKEN_LIMIT, effective_catalog
 
 ResponseType = Literal["chat_completions", "responses", "completions"]
 ModelID = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\s]+$")]
-NonzeroTokens = Annotated[int, Field(gt=0, le=MAX_TOKEN_LIMIT)]
+NonzeroTokens = Annotated[int, Field(strict=True, gt=0, le=MAX_TOKEN_LIMIT)]
 
 
-class ModelSettings(BaseModel):
+class GenerationDefaults(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    temperature: float | None = Field(default=None, strict=True, ge=0, le=2)
+    top_p: float | None = Field(default=None, strict=True, gt=0, le=1)
+    max_output_tokens: NonzeroTokens | None = None
+
+
+class SamplingPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    temperature: float | None = Field(default=None, strict=True, ge=0, le=2)
+    top_p: float | None = Field(default=None, strict=True, gt=0, le=1)
+    default_output_tokens: NonzeroTokens | None = None
+
+
+class LimitsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["manual", "discovered"] = "manual"
-    available: bool = True
     context_window: NonzeroTokens | None = None
     max_input_tokens: NonzeroTokens | None = None
     max_output_tokens: NonzeroTokens | None = None
-    tokenizer: Annotated[str, Field(min_length=1, max_length=64)] | None = None
-    output_limit_parameter: Literal[
-        "max_completion_tokens", "max_tokens", "max_output_tokens", "none",
-    ] | None = None
 
     @model_validator(mode="after")
     def validate_token_limits(self) -> Self:
+        if self.context_window == 1:
+            raise ValueError("The context window must allow input and output.")
         if self.context_window is not None:
             if self.max_output_tokens is not None and self.max_output_tokens >= self.context_window:
                 raise ValueError("The output limit must be smaller than the context window.")
@@ -59,12 +69,40 @@ class CatalogModelData(TypedDict):
     output_limit_parameter: NotRequired[Literal[
         "max_completion_tokens", "max_tokens", "max_output_tokens", "none",
     ] | None]
+    generation_defaults: NotRequired[dict[str, int | float | None] | None]
     catalog: NotRequired[CatalogMetadata]
 
 
 class CatalogData(BaseModel):
     models: dict[str, CatalogModelData]
     models_synced_at: int | None
+
+
+class ModelOverrides(LimitsPatch):
+    tokenizer: Annotated[str, Field(min_length=1, max_length=64)] | None = None
+    output_limit_parameter: Literal[
+        "max_completion_tokens", "max_tokens", "max_output_tokens", "none",
+    ] | None = None
+
+
+class ModelSettings(ModelOverrides):
+    type: Literal["manual", "discovered"] = "manual"
+    available: bool = True
+    generation_defaults: GenerationDefaults | None = None
+
+
+class ModelSettingsPatch(ModelOverrides, SamplingPatch):
+    pass
+
+
+class ModelSettingsPatchBody(BaseModel):
+    model_id: ModelID
+    settings: ModelSettingsPatch
+
+
+class ModelSettingsData(BaseModel):
+    id: str
+    settings: ModelSettingsPatch
 
 
 ModelCatalog = Annotated[dict[ModelID, ModelSettings], Field(max_length=5000)]

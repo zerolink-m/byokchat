@@ -26,6 +26,19 @@ class ConversationSummary(BaseModel):
     provider_id: int | None
     added_at: int
     updated_at: int
+    analysis_status: str
+    analysis_result: dict | None
+    analysis_analyzed: bool
+    analysis_is_current: bool
+    analysis_source_revision: int
+    analysis_analyzed_revision: int | None
+    analysis_config_version: int | None
+    analysis_last_message_id: int | None
+    analysis_completed_at: int | None
+    analysis_error: str | None
+    analysis_attempts: int
+    analysis_lease_until: int | None
+    real_nsfw: bool
 
 
 class ConversationRead(ConversationSummary):

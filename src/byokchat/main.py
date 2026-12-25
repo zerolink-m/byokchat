@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from byokchat.analysis.worker import process_queue
 from byokchat.api.v1 import create_api
 from byokchat.db.session import create_database
 from byokchat.generation.service import recover_abandoned
@@ -21,11 +22,14 @@ logger = logging.getLogger(__name__)
 
 async def periodic(callback, interval):
     while True:
+        delay = interval
         try:
-            await callback()
+            requested = await callback()
+            if interval is None:
+                delay = requested
         except Exception as error:
             logger.warning("Background job %s failed (%s)", callback.func.__name__, type(error).__name__)
-        await asyncio.sleep(interval)
+        await asyncio.sleep(delay or 60)
 
 
 def create_app(settings: Settings | None = None, *, session_factory=None) -> FastAPI:
@@ -40,6 +44,7 @@ def create_app(settings: Settings | None = None, *, session_factory=None) -> Fas
         jobs = []
         if settings.background_jobs:
             callbacks = [
+                (partial(process_queue, session_factory, timeout=settings.provider_timeout_seconds), None),
                 (partial(cleanup_sessions, session_factory, idle_days=settings.session_idle_days),
                  settings.session_cleanup_interval_seconds),
                 (partial(refresh_catalogs, session_factory, timeout=settings.provider_timeout_seconds,

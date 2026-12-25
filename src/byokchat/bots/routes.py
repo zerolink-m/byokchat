@@ -12,6 +12,7 @@ from byokchat.bots.avatar import AVATAR_TYPES, AvatarUnavailable, fetch_avatar
 from byokchat.bots.models import Bot
 from byokchat.bots.schemas import BotCreate, BotRead, BotUpdate
 from byokchat.outbound.urls import OutboundURLError, normalize_url
+from byokchat.statistics.service import record
 
 
 def visible_bots(principal):
@@ -83,6 +84,14 @@ def register(api):
     async def assign_owner(ctx, values):
         values["user_id"] = ctx.principal.id
         return _prepare_values(ctx, values)
+
+    @resource.hook("after_create")
+    async def record_creation(ctx, bot):
+        record(ctx.session, "bot_created", user_id=bot.user_id, bot_id=bot.id)
+
+    @resource.hook("before_delete")
+    async def record_deletion(ctx, bot):
+        record(ctx.session, "bot_deleted", user_id=bot.user_id, bot_id=bot.id, reason="explicit")
 
     @resource.hook("before_update")
     async def validate_update(ctx, values):

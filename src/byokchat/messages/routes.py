@@ -8,6 +8,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import or_, select, update
 
 from byokchat.api.responses import application_errors, bearer_errors, document_crud_errors
+from byokchat.analysis.state import invalidate_analysis
 from byokchat.conversations.models import Conversation
 from byokchat.conversations.routes import conversation_owner
 from byokchat.conversations.schemas import ConversationSummary
@@ -15,6 +16,7 @@ from byokchat.db.base import unix_now
 from byokchat.generation.models import GenerationRequest
 from byokchat.messages.models import Message
 from byokchat.messages.schemas import MessageRead, MessageUpdate, MessageVariants
+from byokchat.statistics.service import message_change
 
 
 class MessageBackend(SQLAlchemyBackend):
@@ -95,9 +97,11 @@ def variant_members(selected):
     )
 
 
-def invalidate_memory(ctx, message):
+async def invalidate_memory(ctx, message):
     conversation = ctx.state["history_conversation"]
     conversation.updated_at = unix_now()
+    if message.is_current and message.kind in ("text", "greeting"):
+        await invalidate_analysis(ctx.session, conversation)
     if (
         message.is_current
         and message.kind != "generation_error"
@@ -154,16 +158,23 @@ def register(api, conversation_resource):
     )
 
     @messages.hook("before_delete")
+    async def record_deletion(ctx, message):
+        message_change(ctx, message, "message_deleted")
+
+    @messages.hook("before_delete")
     async def clear_memory_on_delete(ctx, message):
-        invalidate_memory(ctx, message)
+        await invalidate_memory(ctx, message)
         await ctx.session.execute(update(GenerationRequest).where(
             GenerationRequest.response_message_id == message.id,
             GenerationRequest.response_snapshot.is_not(None),
         ).values(response_snapshot=None))
 
-    @messages.hook("after_update")
-    async def clear_memory_on_edit(ctx, message):
-        invalidate_memory(ctx, message)
+    @messages.override("update")
+    async def edit_message(ctx, message, values):
+        if values.get("content", message.content) != message.content:
+            message_change(ctx, message, "message_edited")
+            await invalidate_memory(ctx, message)
+        return await messages.backend.update(ctx.session, message, values)
 
     variant_errors = {
         **bearer_errors(),
@@ -207,7 +218,7 @@ def register(api, conversation_resource):
             if previous is not None:
                 previous.is_current = False
             selected.is_current = True
-            invalidate_memory(ctx, selected)
+            await invalidate_memory(ctx, selected)
             await ctx.session.flush()
         return ctx.respond("activated", data=selected)
 

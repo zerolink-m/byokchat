@@ -9,13 +9,16 @@ from sqlalchemy import select
 from sqlalchemy.exc import InvalidRequestError
 
 from byokchat.api.responses import application_errors, bearer_errors, document_crud_errors
+from byokchat.analysis.state import provider_changing
 from byokchat.db.base import unix_now
 from byokchat.outbound.urls import OutboundURLError, validate_url
 from byokchat.providers.catalog import effective_catalog
 from byokchat.providers.client import PROVIDER_CONNECTION_CODES, ProviderError, discover_models
 from byokchat.providers.models import Provider
-from byokchat.providers.schemas import CatalogData, ProviderCreate, ProviderPatch, ProviderRead
-from byokchat.providers.service import apply_model_settings, merge_catalog
+from byokchat.providers.schemas import (
+    CatalogData, ModelSettingsData, ModelSettingsPatchBody, ProviderCreate, ProviderPatch, ProviderRead,
+)
+from byokchat.providers.service import apply_model_settings, merge_catalog, patch_one_model
 from byokchat.users.models import User
 
 
@@ -57,13 +60,11 @@ def _catalog_with_settings(ctx, current, submitted):
         ) from exc
 
 
-async def _provider(ctx):
-    provider = await ctx.session.scalar(
-        select(Provider).where(
-            Provider.id == ctx.path_params["provider_id"],
-            *(() if ctx.principal.role == "admin" else (Provider.user_id == ctx.principal.id,)),
-        )
-    )
+async def _provider(ctx, *, lock=False):
+    query = select(Provider).where(Provider.id == ctx.path_params["provider_id"])
+    if ctx.principal.role != "admin":
+        query = query.where(Provider.user_id == ctx.principal.id)
+    provider = await ctx.session.scalar(query.with_for_update() if lock else query)
     if provider is None:
         raise CursedError(ctx.codes.OBJECT_NOT_FOUND)
     return provider
@@ -142,7 +143,12 @@ def register(api):
             else:
                 values["models"] = merge_catalog(models, discovered)
                 values["models_synced_at"] = unix_now()
+        await provider_changing(ctx.session, provider, values)
         return await backend.update(ctx.session, provider, values)
+
+    @resource.hook("before_delete")
+    async def retire_analysis_provider(ctx, provider):
+        await provider_changing(ctx.session, provider)
 
     catalog_errors = {
         **bearer_errors(),
@@ -162,6 +168,32 @@ def register(api):
             "models": effective_catalog(provider.models, provider.response_type),
             "models_synced_at": provider.models_synced_at,
         })
+
+    @api.action(
+        "PATCH", "/providers/{provider_id:int}/models/settings", resource=resource,
+        input_schema=ModelSettingsPatchBody, transactional=True, summary="Update settings for one model",
+        responses={
+            "updated_model": ResponseSpec("EDITED", "Model settings saved.", ModelSettingsData, response_key="model"),
+            **catalog_errors, **application_errors("PROVIDER_MODEL_SETTINGS_INVALID"),
+        },
+    )
+    async def patch_model(ctx, payload):
+        provider = await _provider(ctx, lock=True)
+        model_id = payload.model_id
+        if model_id not in provider.models:
+            raise CursedError(ctx.codes.OBJECT_NOT_FOUND)
+        changes = payload.settings.model_dump(exclude_unset=True)
+        try:
+            models = patch_one_model(provider.models, model_id, changes)
+        except ValueError as exc:
+            raise CursedError(ctx.codes.PROVIDER_MODEL_SETTINGS_INVALID) from exc
+        await provider_changing(ctx.session, provider, {"models": models})
+        provider.models = models
+        stored = provider.models[model_id]
+        settings = {k: v for k, v in stored.items() if k not in {"type", "available", "catalog", "generation_defaults"}}
+        for key, value in stored.get("generation_defaults", {}).items():
+            settings["default_output_tokens" if key == "max_output_tokens" else key] = value
+        return ctx.respond("updated_model", data={"id": model_id, "settings": settings})
 
     @api.action(
         "POST", "/providers/{provider_id:int}/models/refresh", resource=resource, summary="Refresh a model catalog",
@@ -187,7 +219,9 @@ def register(api):
             raise CursedError(ctx.codes.OBJECT_NOT_FOUND) from exc
         if (provider.base_url, provider.auth_key) != baseline:
             raise CursedError(ctx.codes.STALE_DATA)
-        provider.models = merge_catalog(provider.models, discovered)
+        models = merge_catalog(provider.models, discovered)
+        await provider_changing(ctx.session, provider, {"models": models})
+        provider.models = models
         provider.models_synced_at = unix_now()
         await ctx.session.commit()
         return ctx.respond("catalog", data={

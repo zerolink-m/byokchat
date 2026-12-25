@@ -13,6 +13,7 @@ from byokchat.conversations.models import Conversation
 from byokchat.conversations.schemas import ConversationCreate, ConversationRead, ConversationUpdate
 from byokchat.messages.models import Message
 from byokchat.users.preferences import account_nsfw_mode
+from byokchat.statistics.service import deleting_chats, chat_event
 
 
 def conversation_owner(principal):
@@ -72,6 +73,7 @@ def register(api):
         return {
             **values,
             "user_id": ctx.principal.id,
+            "origin_bot_id": bot.id,
             "nsfw_mode": await account_nsfw_mode(ctx.session, ctx.principal.id),
             "system_prompt": bot.system_prompt,
             "generation_settings_snapshot": bot.generation_settings,
@@ -88,12 +90,20 @@ def register(api):
         ))
         await ctx.session.flush()
 
+    @resource.hook("after_create")
+    async def record_creation(ctx, conversation):
+        chat_event(ctx.session, conversation, "conversation_created", key=conversation.id)
+
     @resource.hook("before_delete")
     async def require_idle(ctx, conversation):
         # The CRUD executor already holds the conversation row lock on DELETE.
         from byokchat.generation.service import ensure_idle
 
         await ensure_idle(ctx.session, conversation.id)
+
+    @resource.hook("before_delete")
+    async def record_deletion(ctx, conversation):
+        await deleting_chats(ctx.session, Conversation.id == conversation.id, "conversation_deleted")
 
     @resource.override("update")
     async def update_preference(ctx, conversation, values):
