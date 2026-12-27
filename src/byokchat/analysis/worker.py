@@ -44,7 +44,8 @@ async def _target(db, settings):
         budget=dict(algorithm=1, maximum=maximum, context_window=limits["context_window"],
                     max_input_tokens=limits["max_input_tokens"], max_output_tokens=limits["max_output_tokens"],
                     output_tokens=reserve, output_limit_parameter=limits.get("output_limit_parameter"),
-                    tokenizer=limits.get("tokenizer"), response_type=provider.response_type),
+                    tokenizer=limits.get("tokenizer"), response_type=provider.response_type,
+                    real_nsfw_rules=dict(settings.real_nsfw_rules)),
     )
 
 
@@ -168,13 +169,17 @@ async def _fail(factory, job, code, part_id=None):
             _finish(run, "failed")
 
 
+async def _entries(db, conversation_id):
+    rows = await db.execute(select(Message.id, Message.role, Message.content, Message.position.label("position"))
+                            .where(Message.conversation_id == conversation_id, Message.is_current.is_(True),
+                                   Message.kind.in_(("text", "greeting")))
+                            .order_by(Message.position, Message.id))
+    return [dict(row) for row in rows.mappings()]
+
+
 async def _process(factory, job, budget, timeout):
     async with factory() as db:
-        rows = await db.execute(select(Message.id, Message.role, Message.content, Message.position.label("position"))
-                                .where(Message.conversation_id == job.conversation_id, Message.is_current.is_(True),
-                                       Message.kind.in_(("text", "greeting")))
-                                .order_by(Message.position, Message.id))
-        entries = [dict(row) for row in rows.mappings()]
+        entries = await _entries(db, job.conversation_id)
     parts = await asyncio.to_thread(list, engine.build_parts(entries, budget))
     async with _owned(factory, job) as owned:
         if not owned:
@@ -234,15 +239,25 @@ async def _process(factory, job, budget, timeout):
     async with _owned(factory, job) as owned:
         if not owned:
             return
-        _, chat, run, settings, _ = owned
+        db, chat, run, settings, _ = owned
         if (result["analyzed_tokens"], result["parts_count"]) != (run.source_tokens, run.parts_count):
             raise ValueError("Incomplete analysis")
         chat.real_nsfw = engine.is_nsfw(result, settings.real_nsfw_rules)
         chat.analysis_result = result
+        chat.analysis_run_id = run.id
         chat.analysis_analyzed_revision, chat.analysis_config_version = run.source_revision, run.config_version
         chat.analysis_last_message_id, chat.analysis_completed_at = run.last_message_id, unix_now()
         chat.analysis_status, chat.analysis_attempts, chat.analysis_lease_until = "completed", 0, None
         _finish(run, "completed")
+        if settings.analysis_explanations_enabled:
+            # Queue immediately; the independent sweep also picks up earlier publications.
+            from byokchat.analysis.explanation_state import queue_explanation
+
+            try:
+                await queue_explanation(db, chat, settings)
+            except ValueError:
+                # An incompatible explanation budget must not roll back numeric scores.
+                pass
 
 
 async def _run(factory, job, budget, timeout):

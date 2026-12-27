@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from byokchat.analysis import engine, worker
-from byokchat.analysis.models import AnalysisPart, AnalysisRun
+from byokchat.analysis import engine, explanation_state, state, worker
+from byokchat.analysis.explanation_worker import process_explanation_queue
+from byokchat.analysis.models import AnalysisExplanation, AnalysisPart, AnalysisRun
 from byokchat.conversations.models import Conversation
 from byokchat.db.metadata import metadata
 from byokchat.messages.models import Message
@@ -212,3 +213,131 @@ async def test_expired_lease_reclaimed_and_old_worker_fenced(queue, late_error):
         assert (await db.scalars(select(AnalysisRun))).one().state == "completed"
         part = (await db.scalars(select(AnalysisPart))).one()
         assert part.attempts == 2 and part.result["absolute_scores"]["adult_content"] == 0
+
+
+@pytest.fixture
+async def published(queue):
+    factory, generate = queue
+    await worker.process_queue(factory)
+    generate.reset_mock()
+    assert await process_explanation_queue(factory) == 25
+    generate.assert_not_awaited()
+    async with factory.begin() as db:
+        settings = await db.get(ServiceSettings, 1)
+        chat = await db.get(Conversation, 1)
+        run = await db.get(AnalysisRun, chat.analysis_run_id)
+        assert run.budget["real_nsfw_rules"] == settings.real_nsfw_rules
+        assert await db.scalar(select(AnalysisExplanation)) is None
+        settings.analysis_explanations_enabled = True
+        settings.analysis_explanation_output_tokens = 900
+    # The numeric result predates opt-in. The sweep must discover it without a POST.
+    async with factory() as db:
+        assert await db.scalar(select(AnalysisExplanation)) is None
+    return factory, generate
+
+
+def explanation(value=None):
+    return json.dumps({"schema_version": 1, "groups": {}, "subcategories": {},
+                       "absolute_scores": {"adult_content": value}})
+
+
+@pytest.mark.parametrize("null", [True, False])
+async def test_explanation_sweep_verified_or_null(published, null):
+    factory, generate = published
+
+    async def answer(provider, model, messages, options, **kwargs):
+        assert provider.id == 1 and model == "classifier" and options["max_output_tokens"] == 900
+        assert kwargs["timeout"] == 8
+        source = json.loads(messages[1]["content"])["transcript"]
+        assert [m["content"] for m in source] == ["hello", "middle", "last"]
+        return explanation(None if null else {"description": "Пример эпизода.", "citations": [
+            {"ref": source[0]["ref"], "quote": "hello"},
+        ]})
+
+    generate.side_effect = answer
+    await process_explanation_queue(factory, timeout=8)
+    await process_explanation_queue(factory)
+    generate.assert_awaited_once()
+    async with factory.begin() as db:
+        row = await db.scalar(select(AnalysisExplanation))
+        chat = await db.get(Conversation, 1)
+        assert row.status == "completed" and row.run_id == chat.analysis_run_id
+        assert row.result["eligible_count"] == 1 and row.result["explained_count"] == int(not null)
+        assert "hello" not in json.dumps(row.result) and row.checkpoint is None
+        if not null:
+            citation = row.result["absolute_scores"]["adult_content"]["citations"][0]
+            assert (citation["message_id"], citation["start_offset"], citation["end_offset"]) == (1, 0, 5)
+        settings = await db.get(ServiceSettings, 1)
+        await explanation_state.queue_explanation(db, chat, settings, force=True)
+        with pytest.raises(RuntimeError):
+            await explanation_state.queue_explanation(db, chat, settings, force=True)
+        assert row.status == "pending" and chat.analysis_status == "completed" and chat.updated_at == 100
+
+
+async def test_explanation_retry_preserves_numbers(published, monkeypatch):
+    factory, generate = published
+    generate.side_effect = client.ProviderError("secret", code="PROVIDER_TIMEOUT")
+    await process_explanation_queue(factory)
+    await process_explanation_queue(factory)
+    generate.assert_awaited_once()
+    async with factory() as db:
+        row = await db.scalar(select(AnalysisExplanation))
+        assert row.error_code == "PROVIDER_TIMEOUT" and row.next_attempt_at
+        monkeypatch.setattr(explanation_state, "unix_now", lambda: row.next_attempt_at)
+    await process_explanation_queue(factory)
+    await process_explanation_queue(factory)
+    assert generate.await_count == 2
+    async with factory() as db:
+        failed = await db.scalar(select(AnalysisExplanation))
+        chat = await db.get(Conversation, 1)
+        assert failed.status == "failed" and failed.next_attempt_at is None
+        assert chat.analysis_status == "completed" and chat.analysis_result and chat.real_nsfw
+
+
+@pytest.mark.parametrize("change", ["history", "config", "rerun", "disable"])
+async def test_explanation_fence_during_provider_call(published, change):
+    factory, generate = published
+
+    async def mutate(*args, **kwargs):
+        async with factory.begin() as db:
+            chat = await db.get(Conversation, 1)
+            settings = await db.get(ServiceSettings, 1)
+            if change == "history":
+                await state.invalidate_analysis(db, chat)
+            elif change == "config":
+                await explanation_state.invalidate_explanation_config(db, settings)
+            elif change == "rerun":
+                chat.analysis_run_id += 1
+            else:
+                settings.analysis_enabled = False
+        return explanation()
+
+    generate.side_effect = mutate
+    await process_explanation_queue(factory)
+    generate.assert_awaited_once()
+    async with factory() as db:
+        row = await db.scalar(select(AnalysisExplanation))
+        assert row.status == "stale" and row.result is row.checkpoint is row.lease_token is None
+        assert (await db.get(Conversation, 1)).analysis_result is not None
+
+
+async def test_explanation_resume_and_revoke(published):
+    factory, _ = published
+    old = await explanation_state.claim(factory, 1)
+    assert await explanation_state.claim(factory, 1) is None
+    progress = {"batches": {"1.0.0": {"absolute_scores.adult_content": None}}}
+    assert await explanation_state.checkpoint(factory, old, progress)
+    async with factory.begin() as db:
+        (await db.scalar(select(AnalysisExplanation))).lease_until = 1
+    new = await explanation_state.claim(factory, 1)
+    assert new.checkpoint == progress and new.token != old.token
+    assert not await explanation_state.finish(factory, old, {})
+    assert not await explanation_state.fail(factory, old, "PROVIDER_TIMEOUT")
+    assert await explanation_state.fail(factory, new, "PROVIDER_INVALID_RESPONSE", {"explained_count": 1})
+    async with factory.begin() as db:
+        row = await db.scalar(select(AnalysisExplanation))
+        assert row.status == "partial" and row.checkpoint == progress and row.result
+        await state.invalidate_analysis(db, await db.get(Conversation, 1))
+    async with factory() as db:
+        row = await db.scalar(select(AnalysisExplanation))
+        assert row.status == "stale" and row.result is row.checkpoint is None

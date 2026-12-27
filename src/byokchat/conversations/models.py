@@ -1,7 +1,8 @@
-from sqlalchemy import Boolean, ForeignKey, Index, JSON, String, Text, false, select
+from sqlalchemy import Boolean, ForeignKey, Index, JSON, String, Text, case, false, select
 from sqlalchemy.dialects.mysql import VARCHAR
 from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
+from byokchat.analysis.models import AnalysisExplanation
 from byokchat.bots.models import Bot
 from byokchat.db.base import Base, ID, TimestampMixin, UNIX_TIME
 from byokchat.service_settings import ServiceSettings, U32
@@ -39,6 +40,7 @@ class Conversation(TimestampMixin, Base):
     provider_id: Mapped[int | None] = mapped_column(
         ID, ForeignKey("providers.id", ondelete="SET NULL"),
     )
+    analysis_run_id: Mapped[int | None] = mapped_column(ID)
     analysis_source_revision: Mapped[int] = mapped_column(ID, default=1, server_default="1")
     analysis_analyzed_revision: Mapped[int | None] = mapped_column(ID)
     analysis_config_version: Mapped[int | None] = mapped_column(ID)
@@ -52,6 +54,36 @@ class Conversation(TimestampMixin, Base):
     analysis_next_attempt_at: Mapped[int | None] = mapped_column(UNIX_TIME)
     analysis_lease_until: Mapped[int | None] = mapped_column(UNIX_TIME)
     bot: Mapped[Bot | None] = relationship(lazy="raise")
+
+    # Fetch only status, never the private result/checkpoint in conversation lists.
+    _explanation_status = column_property(
+        select(case(
+            (~(ServiceSettings.analysis_enabled & ServiceSettings.analysis_explanations_enabled), "disabled"),
+            (AnalysisExplanation.id.is_(None), "not_requested"),
+            ((AnalysisExplanation.source_revision == analysis_source_revision)
+             & (AnalysisExplanation.config_version == analysis_config_version)
+             & (AnalysisExplanation.explanation_config_version == ServiceSettings.explanation_config_version)
+             & (AnalysisExplanation.schema_version == 1), AnalysisExplanation.status),
+            else_="stale",
+        )).select_from(ServiceSettings).outerjoin(
+            AnalysisExplanation, (AnalysisExplanation.conversation_id == id) & (AnalysisExplanation.run_id == analysis_run_id),
+        ).where(ServiceSettings.id == 1).correlate_except(ServiceSettings, AnalysisExplanation).scalar_subquery(),
+        expire_on_flush=False,
+    )
+
+    @property
+    def analysis_explanation_status(self) -> str:
+        # INSERT does not load the computed status; serialization must not trigger async I/O.
+        status = vars(self).get("_explanation_status", "stale") or "disabled"
+        if status in ("disabled", "stale"):
+            return status
+        if not self.analysis_is_current or self.analysis_run_id is None or self.analysis_result is None:
+            return "stale"
+        return status
+
+    @property
+    def analysis_explanations_available(self) -> bool:
+        return self.analysis_explanation_status in ("completed", "partial")
 
     @property
     def analysis_analyzed(self) -> bool:

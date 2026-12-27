@@ -3,7 +3,11 @@ from cursedapi.fastapi import ResponseSpec
 from cursedapi.sqlalchemy import SQLAlchemyBackend
 from sqlalchemy import select
 
-from byokchat.analysis.schemas import AnalysisSettingsPatch, AnalysisSettingsRead, AnalysisTriggerRead
+from byokchat.analysis.explanation_read import published_run, read_explanations
+from byokchat.analysis.explanation_state import invalidate_explanation_config, queue_explanation
+from byokchat.analysis.schemas import (
+    AnalysisExplanationsRead, AnalysisSettingsPatch, AnalysisSettingsRead, AnalysisTriggerRead, ExplanationSettings,
+)
 from byokchat.analysis.state import invalidate_config, queue_analysis
 from byokchat.auth.policy import AdminPolicy
 from byokchat.api.responses import application_errors, bearer_errors
@@ -18,7 +22,19 @@ from byokchat.users.models import User
 _VERSION_FIELDS = {"analysis_provider_id", "analysis_model", "analysis_output_tokens", "real_nsfw_rules"}
 
 
-async def _configuration_error(session, settings):
+async def _conversation(ctx, *, read_only=False):
+    cid = ctx.path_params["object_id"]
+    if not 0 < cid <= 2**64 - 1:
+        raise CursedError(ctx.codes.CHAT_CONVERSATION_NOT_FOUND)
+    query = select(Conversation).where(Conversation.id == cid, *conversation_owner(ctx.principal))
+    # Under READ COMMITTED, keep the revision stable until all citation slices are read.
+    chat = await ctx.session.scalar(query.with_for_update(read=read_only))
+    if chat is None:
+        raise CursedError(ctx.codes.CHAT_CONVERSATION_NOT_FOUND)
+    return chat
+
+
+async def _configuration_error(session, settings, *, explanations=True):
     if not settings.analysis_provider_id:
         return "CHAT_PROVIDER_NOT_FOUND"
     provider = await session.scalar(select(Provider).join(User).where(
@@ -31,6 +47,8 @@ async def _configuration_error(session, settings):
         return "MODEL_UNAVAILABLE"
     limits = effective_settings(model, provider.response_type, BUILTIN_FALLBACK_LIMITS | settings.fallback_limits)
     reserve = settings.analysis_output_tokens
+    if explanations and settings.analysis_explanations_enabled:
+        reserve = max(reserve, settings.analysis_explanation_output_tokens)
     if reserve >= limits["context_window"] or reserve > limits["max_output_tokens"]:
         return "OUTPUT_LIMIT_EXCEEDED"
     return None
@@ -95,32 +113,27 @@ def register(api, conversation_resource=None):
             raise CursedError(ctx.codes[error])
         if changed & _VERSION_FIELDS:
             await invalidate_config(ctx.session, settings)
+        if changed & ExplanationSettings.model_fields.keys():
+            await invalidate_explanation_config(ctx.session, settings)
         return _response(ctx, settings, error)
 
     @api.action(
         "POST", "/conversations/{object_id:int}/analyze", resource=conversation_resource,
-        policy=ConversationPolicy(), backend=SQLAlchemyBackend(Conversation), transactional=True,
+        policy=AdminPolicy(), backend=SQLAlchemyBackend(Conversation), transactional=True,
         summary="Queue a complete recheck of the active conversation history",
         responses={
             "accepted": ResponseSpec("ACCEPTED", "Analysis queued.", AnalysisTriggerRead, response_key="analysis"),
             "busy": ResponseSpec("OPERATION_IN_PROGRESS", "Analysis is already in progress."),
             "disabled": ResponseSpec("FUNCTION_DISABLED", "Analysis is disabled."),
-            **errors, **target_errors, **application_errors("CHAT_CONVERSATION_NOT_FOUND"),
+            **admin_errors, **target_errors, **application_errors("CHAT_CONVERSATION_NOT_FOUND"),
         },
     )
     async def analyze(ctx):
-        conversation_id = ctx.path_params["object_id"]
-        if not 0 < conversation_id <= 2**64 - 1:
-            raise CursedError(ctx.codes.CHAT_CONVERSATION_NOT_FOUND)
-        conversation = await ctx.session.scalar(select(Conversation).where(
-            Conversation.id == conversation_id, *conversation_owner(ctx.principal),
-        ).with_for_update())
-        if conversation is None:
-            raise CursedError(ctx.codes.CHAT_CONVERSATION_NOT_FOUND)
+        conversation = await _conversation(ctx)
         settings = await _settings(ctx)
         if not settings.analysis_enabled:
             raise CursedError(ctx.codes.FUNCTION_DISABLED)
-        error = await _configuration_error(ctx.session, settings)
+        error = await _configuration_error(ctx.session, settings, explanations=False)
         if error:
             raise CursedError(ctx.codes[error])
         if conversation.analysis_status == "processing":
@@ -130,4 +143,51 @@ def register(api, conversation_resource=None):
             "conversation_id": conversation.id,
             "status": conversation.analysis_status,
             "source_revision": conversation.analysis_source_revision,
+        })
+
+    @api.action(
+        "GET", "/conversations/{object_id:int}/analysis/explanations", resource=conversation_resource,
+        policy=ConversationPolicy(), backend=SQLAlchemyBackend(Conversation),
+        summary="Read current explanations and verified citations without queuing work",
+        responses={
+            "explanations": ResponseSpec("SUCCESS", "Analysis explanations.", AnalysisExplanationsRead,
+                                         response_key="explanations"),
+            **errors, **application_errors("CHAT_CONVERSATION_NOT_FOUND"),
+        },
+    )
+    async def explanations(ctx):
+        chat = await _conversation(ctx, read_only=True)
+        data = await read_explanations(ctx.session, chat, await _settings(ctx, lock={"read": True}))
+        return ctx.respond("explanations", data=data)
+
+    @api.action(
+        "POST", "/conversations/{object_id:int}/analysis/explain", resource=conversation_resource,
+        policy=AdminPolicy(), backend=SQLAlchemyBackend(Conversation), transactional=True,
+        summary="Queue explanations for the published numeric analysis",
+        responses={
+            "accepted": ResponseSpec("ACCEPTED", "Explanations queued.", AnalysisTriggerRead, response_key="analysis"),
+            "busy": ResponseSpec("OPERATION_IN_PROGRESS", "Explanations are already queued or processing."),
+            "disabled": ResponseSpec("FUNCTION_DISABLED", "Analysis or explanations are disabled."),
+            "stale": ResponseSpec("CONFLICT", "A current numeric analysis is required."),
+            **admin_errors, **target_errors, **application_errors("CHAT_CONVERSATION_NOT_FOUND"),
+        },
+    )
+    async def explain(ctx):
+        chat = await _conversation(ctx)
+        settings = await _settings(ctx, lock={"read": True})
+        if not settings.analysis_enabled or not settings.analysis_explanations_enabled:
+            raise CursedError(ctx.codes.FUNCTION_DISABLED)
+        error = await _configuration_error(ctx.session, settings)
+        if error:
+            raise CursedError(ctx.codes[error])
+        if not await published_run(ctx.session, chat):
+            raise CursedError(ctx.codes.CONFLICT, "A current numeric analysis is required.")
+        try:
+            row = await queue_explanation(ctx.session, chat, settings, force=True)
+        except RuntimeError as exc:
+            raise CursedError(ctx.codes.OPERATION_IN_PROGRESS) from exc
+        except ValueError as exc:
+            raise CursedError(ctx.codes.CONFLICT) from exc
+        return ctx.respond("accepted", data={
+            "conversation_id": chat.id, "status": row.status, "source_revision": row.source_revision,
         })

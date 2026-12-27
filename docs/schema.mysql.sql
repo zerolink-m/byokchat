@@ -111,6 +111,7 @@ CREATE TABLE conversations (
 	analysis_error VARCHAR(64),
 	analysis_next_attempt_at BIGINT UNSIGNED,
 	analysis_lease_until BIGINT UNSIGNED,
+	analysis_run_id BIGINT UNSIGNED,
 	CONSTRAINT pk_conversations PRIMARY KEY (id),
 	CONSTRAINT fk_conversations_user_id_users FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE,
 	CONSTRAINT fk_conversations_bot_id_bots FOREIGN KEY(bot_id) REFERENCES bots (id) ON DELETE SET NULL,
@@ -193,6 +194,13 @@ CREATE TABLE service_settings (
 	analysis_batch_size INTEGER UNSIGNED NOT NULL DEFAULT '10',
 	analysis_max_attempts INTEGER UNSIGNED NOT NULL DEFAULT '3',
 	analysis_lease_seconds INTEGER UNSIGNED NOT NULL DEFAULT '300',
+	analysis_explanations_enabled BOOL NOT NULL DEFAULT false,
+	analysis_explanation_output_tokens INTEGER UNSIGNED NOT NULL DEFAULT '4096',
+	analysis_description_max_chars INTEGER UNSIGNED NOT NULL DEFAULT '350',
+	analysis_max_citations INTEGER UNSIGNED NOT NULL DEFAULT '2',
+	analysis_quote_max_chars INTEGER UNSIGNED NOT NULL DEFAULT '200',
+	analysis_explanation_language VARCHAR(16) NOT NULL DEFAULT 'ru',
+	explanation_config_version BIGINT UNSIGNED NOT NULL DEFAULT '1',
 	real_nsfw_rules JSON NOT NULL,
 	added_at BIGINT UNSIGNED NOT NULL,
 	updated_at BIGINT UNSIGNED NOT NULL,
@@ -263,6 +271,35 @@ CREATE TABLE analysis_runs (
 )ENGINE=InnoDB CHARSET=utf8mb4;
 
 CREATE INDEX ix_analysis_revision ON analysis_runs (conversation_id, source_revision, config_version);
+
+CREATE TABLE analysis_explanations (
+	id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+	conversation_id BIGINT UNSIGNED NOT NULL,
+	run_id BIGINT UNSIGNED NOT NULL,
+	source_revision BIGINT UNSIGNED NOT NULL,
+	config_version BIGINT UNSIGNED NOT NULL,
+	explanation_config_version BIGINT UNSIGNED NOT NULL DEFAULT '1',
+	schema_version INTEGER UNSIGNED NOT NULL DEFAULT '1',
+	status VARCHAR(16) NOT NULL DEFAULT 'pending',
+	result JSON,
+	checkpoint JSON,
+	attempts INTEGER UNSIGNED NOT NULL DEFAULT '0',
+	error_code VARCHAR(64),
+	next_attempt_at BIGINT UNSIGNED,
+	lease_until BIGINT UNSIGNED,
+	lease_token BINARY(16),
+	completed_at BIGINT UNSIGNED,
+	added_at BIGINT UNSIGNED NOT NULL,
+	updated_at BIGINT UNSIGNED NOT NULL,
+	CONSTRAINT pk_analysis_explanations PRIMARY KEY (id),
+	CONSTRAINT uq_analysis_explanations_conversation_id UNIQUE (conversation_id),
+	CONSTRAINT fk_analysis_explanations_conversation_id_conversations FOREIGN KEY(conversation_id) REFERENCES conversations (id) ON DELETE CASCADE,
+	CONSTRAINT fk_analysis_explanations_run_id_analysis_runs FOREIGN KEY(run_id) REFERENCES analysis_runs (id) ON DELETE CASCADE
+)ENGINE=InnoDB CHARSET=utf8mb4;
+
+CREATE INDEX ix_analysis_explanations_queue ON analysis_explanations (status, next_attempt_at, id);
+
+CREATE INDEX ix_analysis_explanations_lease ON analysis_explanations (status, lease_until, id);
 
 CREATE TABLE analysis_parts (
 	id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,

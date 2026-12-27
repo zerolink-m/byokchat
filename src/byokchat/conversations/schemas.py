@@ -27,6 +27,8 @@ class ConversationSummary(BaseModel):
     added_at: int
     updated_at: int
     analysis_status: str
+    analysis_explanation_status: str
+    analysis_explanations_available: bool
     analysis_result: dict | None
     analysis_analyzed: bool
     analysis_is_current: bool

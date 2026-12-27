@@ -57,7 +57,7 @@ async def analysis_api():
     register_application_codes(api)
     parent = conversations(api)
     messages(api, parent)
-    register(api)
+    register(api, parent)
     providers.register(api)
     generation_settings.register(api)
     try:
@@ -100,11 +100,12 @@ async def test_settings_validate_and_version(analysis_api):
 
 async def test_manual_queue_and_history(analysis_api):
     client, sessions = analysis_api
-    assert (await client.post(ANALYZE, headers={"x-id": "2"})).status_code == 404
-    assert (await client.post(ANALYZE)).status_code == 400
+    assert (await client.post(ANALYZE, headers={"x-id": "2"})).status_code == 403
+    assert (await client.post(ANALYZE)).status_code == 403
+    assert (await client.post(ANALYZE, headers=ADMIN)).status_code == 400
     await client.patch(SETTINGS, headers=ADMIN, json={"data": CONFIG})
-    for headers in ({}, ADMIN):
-        queued = await client.post(ANALYZE, headers=headers)
+    for _ in range(2):
+        queued = await client.post(ANALYZE, headers=ADMIN)
         assert queued.status_code == 202, queued.text
         assert queued.json()["data"]["analysis"] == {"conversation_id": 1, "status": "pending", "source_revision": 1}
     async with sessions.begin() as db:
@@ -113,12 +114,12 @@ async def test_manual_queue_and_history(analysis_api):
         chat.analysis_status, chat.analysis_lease_until = "processing", 9999999999
         db.add(AnalysisRun(id=1, conversation_id=1, source_revision=1, config_version=2, provider_id=3,
                            model="test/model", prompt_version=1, schema_version=2, budget={}, lease_token=b"x" * 16))
-    assert (await client.post(ANALYZE)).status_code == 409
+    assert (await client.post(ANALYZE, headers=ADMIN)).status_code == 409
     base = CHAT + "/messages/"
     for mid, content in ((1, "reply"), (2, "new")):
         assert (await client.patch(base + str(mid), json={"data": {"message": {"content": content}}})).status_code == 200
     assert (await client.post(base + "1/activate")).status_code == 200
-    assert (await client.post(ANALYZE)).status_code == 409
+    assert (await client.post(ANALYZE, headers=ADMIN)).status_code == 409
     assert (await client.post(base + "2/activate")).status_code == 200
     async with sessions() as db:
         chat = await db.get(Conversation, 1)

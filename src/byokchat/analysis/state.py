@@ -1,7 +1,7 @@
 from sqlalchemy import select, update
 from sqlalchemy.orm.attributes import flag_modified
 
-from byokchat.analysis.models import AnalysisRun
+from byokchat.analysis.models import AnalysisExplanation, AnalysisRun
 from byokchat.conversations.models import Conversation
 from byokchat.db.base import unix_now
 from byokchat.providers.catalog import effective_settings
@@ -19,6 +19,22 @@ async def _retire(session, *conditions, state="stale"):
     ).values(state=state, lease_token=None, finished_at=unix_now()))
 
 
+async def _retire_explanations(session, condition):
+    """Revoke workers and erase both published and intermediate retellings in this transaction."""
+    await session.execute(update(AnalysisExplanation).where(condition).values(
+        status="stale", result=None, checkpoint=None, lease_token=None, lease_until=None,
+        next_attempt_at=None, error_code=None, completed_at=None,
+    ))
+
+
+async def invalidate_explanation_config(session, settings):
+    """Fence explanation jobs without invalidating the published numeric analysis."""
+    settings.explanation_config_version = (settings.explanation_config_version or 0) + 1
+    await _retire_explanations(
+        session, AnalysisExplanation.explanation_config_version != settings.explanation_config_version,
+    )
+
+
 async def queue_analysis(session, conversation, *, history_changed=False):
     """The caller holds the conversation lock. Keep the last published result intact."""
     if history_changed:
@@ -30,6 +46,7 @@ async def queue_analysis(session, conversation, *, history_changed=False):
         setattr(conversation, key, value)
     await _retire(session, AnalysisRun.conversation_id == conversation.id,
                   state="stale" if history_changed else "cancelled")
+    await _retire_explanations(session, AnalysisExplanation.conversation_id == conversation.id)
 
 
 async def invalidate_analysis(session, conversation):
@@ -43,6 +60,7 @@ async def invalidate_config(session, settings):
         Conversation.analysis_status.in_(("processing", "failed")) | (Conversation.analysis_attempts > 0),
     ).values(**_PENDING, updated_at=Conversation.updated_at))
     await _retire(session, AnalysisRun.config_version != settings.analysis_config_version)
+    await _retire_explanations(session, AnalysisExplanation.config_version != settings.analysis_config_version)
 
 
 def _split_settings(settings, provider, *, models=None, fallback_limits=None):
